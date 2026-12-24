@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use interprocess::local_socket::Stream;
 
 use crate::ipc::{self, ClientMessage, IpcError, SOCKET_NAME, ServerMessage};
+use crate::journal;
 
 pub const POOL_SIZE: usize = 2;
 
@@ -27,11 +28,21 @@ struct Slot {
     alive: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct PoolStatus {
+    pub ready: usize,
+    pub version: String,
+    pub threads: u32,
+}
+
 pub struct Pool {
     source: PathBuf,
     seen: ExeStamp,
     cursor: usize,
     slots: Vec<Slot>,
+    version: String,
+    threads: u32,
+    probes: u8,
 }
 
 struct WorkerView {
@@ -60,10 +71,14 @@ impl Pool {
             seen,
             cursor: 0,
             slots: Vec::new(),
+            version: String::new(),
+            threads: 0,
+            probes: 0,
         };
         pool.reconcile();
         if pool.is_usable() {
             tracing::info!(role = "frontend", backends = POOL_SIZE, "pool");
+            journal::note("frontend", &format!("池 {POOL_SIZE}"));
             Ok(pool)
         } else {
             Err(IpcError::Disconnected)
@@ -78,14 +93,39 @@ impl Pool {
         self.slots.iter_mut().any(Slot::usable)
     }
 
+    pub fn status(&mut self) -> PoolStatus {
+        probe_version(self);
+        let mut ready = 0;
+        for slot in &mut self.slots {
+            if slot.refresh() {
+                ready += 1;
+            }
+        }
+        PoolStatus {
+            ready,
+            version: self.version.clone(),
+            threads: self.threads,
+        }
+    }
+
     pub fn query(&mut self, id: u64, raw: &str, cursor: usize) -> Result<ServerMessage, IpcError> {
-        self.reconcile();
-        let message = ClientMessage::Query {
+        self.dispatch(ClientMessage::Query {
             id,
             raw: raw.to_string(),
             cursor,
             tab_complete: false,
-        };
+        })
+    }
+
+    pub fn execute(&mut self, id: u64, raw: &str) -> Result<ServerMessage, IpcError> {
+        self.dispatch(ClientMessage::Execute {
+            id,
+            candidate_id: raw.to_string(),
+        })
+    }
+
+    fn dispatch(&mut self, message: ClientMessage) -> Result<ServerMessage, IpcError> {
+        self.reconcile();
         let mut last = IpcError::Disconnected;
         let tries = self.slots.len().max(1);
         for _ in 0..tries {
@@ -120,7 +160,11 @@ impl Pool {
         };
         if latest != self.seen {
             tracing::info!(role = "frontend", "backend exe changed");
+            journal::note("frontend", "后端更新");
             self.seen = latest;
+            self.version.clear();
+            self.threads = 0;
+            self.probes = 0;
         }
         for _ in 0..(POOL_SIZE + 2) {
             self.drop_dead();
@@ -234,6 +278,7 @@ impl Pool {
         match connect_backoff(&socket) {
             Ok(stream) => {
                 tracing::info!(role = "frontend", pid = child.id(), "backend ready");
+                journal::note("frontend", "后端就绪");
                 self.slots.push(Slot {
                     socket,
                     child,
@@ -370,8 +415,41 @@ fn read_stamp(path: &Path) -> Result<ExeStamp, IpcError> {
     })
 }
 
+fn probe_version(pool: &mut Pool) {
+    if !pool.version.is_empty() || pool.probes >= 5 {
+        return;
+    }
+    let Some(index) = pool
+        .slots
+        .iter()
+        .position(|slot| !slot.draining && !slot.busy && slot.alive && slot.stream.is_some())
+    else {
+        return;
+    };
+    pool.probes += 1;
+    pool.slots[index].busy = true;
+    let result = pool.exchange(index, &ClientMessage::Health { id: 0 });
+    if let Some(slot) = pool.slots.get_mut(index) {
+        slot.busy = false;
+    }
+    match result {
+        Ok(ServerMessage::Health {
+            version, threads, ..
+        }) => {
+            pool.version = version;
+            pool.threads = threads;
+        }
+        Err(_) => {
+            if let Some(slot) = pool.slots.get_mut(index) {
+                slot.stream = None;
+            }
+        }
+        Ok(_) => {}
+    }
+}
+
 fn copy_backend(source: &Path, seq: u64) -> Result<PathBuf, IpcError> {
-    let dir = std::env::temp_dir().join("command-block-bin");
+    let dir = crate::paths::temp_dir().join("bin");
     std::fs::create_dir_all(&dir).map_err(IpcError::from)?;
     let dest = dir.join(format!(
         "cb-backend-{}-{seq}{}",
@@ -413,7 +491,7 @@ fn connect_backoff(name: &str) -> Result<Stream, IpcError> {
 }
 
 fn worker_dir() -> PathBuf {
-    std::env::temp_dir().join("command-block-workers")
+    crate::paths::temp_dir().join("workers")
 }
 
 fn write_registry(pid: u32, socket: &str, copy: &Path) -> PathBuf {

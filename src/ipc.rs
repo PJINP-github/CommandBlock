@@ -29,6 +29,10 @@ pub enum ClientMessage {
     Health {
         id: u64,
     },
+    Execute {
+        id: u64,
+        candidate_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +59,11 @@ pub enum ServerMessage {
         id: u64,
         message: String,
     },
+    Executed {
+        id: u64,
+        #[serde(default)]
+        message: String,
+    },
 }
 
 impl ServerMessage {
@@ -63,7 +72,8 @@ impl ServerMessage {
             Self::Results { id, .. }
             | Self::Pong { id }
             | Self::Health { id, .. }
-            | Self::Error { id, .. } => *id,
+            | Self::Error { id, .. }
+            | Self::Executed { id, .. } => *id,
         }
     }
 }

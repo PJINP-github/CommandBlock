@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::engine::{self, Shortcuts};
 use crate::ipc::{Candidate, IpcError, ServerMessage};
 
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -28,6 +29,7 @@ pub struct AppState {
     pub actions: Vec<String>,
     cache: Mutex<HashMap<String, CachedSearch>>,
     pub query_delay: Duration,
+    pub shortcuts: Shortcuts,
 }
 
 impl AppState {
@@ -37,7 +39,15 @@ impl AppState {
 
     pub fn build(workers: usize, query_delay: Duration) -> Arc<Self> {
         let workers = workers.clamp(1, 64);
-        tracing::info!(role = "backend", threads = workers, index = "empty", "warm");
+        let shortcuts = engine::load_shortcuts();
+        tracing::info!(
+            role = "backend",
+            threads = workers,
+            index = "empty",
+            aliases = shortcuts.alias_count(),
+            "warm"
+        );
+        crate::journal::note("backend", &format!("线程 {workers}"));
         Arc::new(Self {
             started: Instant::now(),
             config: Config {
@@ -48,6 +58,7 @@ impl AppState {
             actions: Vec::new(),
             cache: Mutex::new(HashMap::new()),
             query_delay,
+            shortcuts,
         })
     }
 
@@ -178,10 +189,7 @@ pub fn write_state(path: &Path, state: &AppState) -> Result<(), IpcError> {
 
 fn state_path() -> PathBuf {
     let seq = STATE_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "command-block-state-{}-{seq}.json",
-        std::process::id()
-    ))
+    crate::paths::temp_dir().join(format!("state-{}-{seq}.json", std::process::id()))
 }
 
 fn worker_count() -> usize {
@@ -355,5 +363,12 @@ mod tests {
         assert!(text.contains("\"threads\":2"), "{text}");
         let _ = std::fs::remove_file(path);
         assert_eq!(state.config.workers, 2);
+    }
+
+    #[test]
+    fn state_file_goes_to_data_temp() {
+        let path = state_path();
+        assert_eq!(path.parent(), Some(crate::paths::temp_dir().as_path()));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("json"));
     }
 }

@@ -1,5 +1,8 @@
 pub mod backend;
+pub mod engine;
 pub mod ipc;
+pub mod journal;
+pub mod paths;
 pub mod pool;
 pub mod runtime;
 

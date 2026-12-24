@@ -1,0 +1,102 @@
+# Command Block 快捷方式配置
+# 后端启动时读取 data/setting/config.yaml
+# 解析顺序：shortcut_index.aliases -> shortcuts -> 直接路径 -> actions
+
+version: 1
+schema: command-block.shortcuts/v1
+
+settings:
+  expand_env: true
+  case_sensitive: false
+  default_open_mode:
+    file: default
+    folder: explorer
+    app: default
+  action:
+    timeout_ms: 5000
+    allow_shell: false
+    require_confirm_for_shell: true
+  resolve_order:
+    - alias
+    - shortcut
+    - direct_path
+    - action
+
+domains:
+  'f:':
+    kind: file
+    open: default
+    description: '文件'
+  'd:':
+    kind: folder
+    open: explorer
+    description: '文件夹'
+  'a:':
+    kind: app
+    open: default
+    description: '应用'
+  'm:':
+    kind: action
+    open: execute
+    description: '动作'
+  'u:':
+    kind: url
+    open: default
+    description: 'URL'
+  't:':
+    kind: text
+    open: copy
+    description: '文本'
+
+shortcuts:
+  files:
+    - alias: mihomo-readme
+      path: 'C:\AppStore\Mihomo\README.txt'
+      open: default
+      description: 'Mihomo README 文件'
+  folders:
+    - alias: mihomo
+      path: 'C:\AppStore\Mihomo'
+      open: explorer
+      description: 'Mihomo 目录'
+  apps:
+    - alias: code
+      path: 'C:\software\VSCode\Code.exe'
+      args: []
+      cwd: ''
+      env: {}
+      open: default
+      description: 'VS Code'
+
+# 动作定义留给后续阶段。这里只保留空列表。
+actions:
+  definitions: []
+
+shortcut_index:
+  aliases:
+    - key: 'a:code'
+      target: 'a:C:\software\VSCode\Code.exe'
+      description: '应用快捷索引：a:code 等价于 a:C:\software\VSCode\Code.exe'
+    - key: 'd:mihomo'
+      target: 'd:C:\AppStore\Mihomo'
+      description: '目录快捷索引：d:mihomo 等价于 d:C:\AppStore\Mihomo'
+    - key: 'f:readme'
+      target: 'f:C:\AppStore\Mihomo\README.txt'
+      description: '文件快捷索引：f:readme 等价于 f:C:\AppStore\Mihomo\README.txt'
+    - key: 'm:mihomo'
+      target: 'm:open_mihomo'
+      description: '动作快捷索引：m:mihomo 等价于 m:open_mihomo'
+    - key: 'u:github'
+      target: 'u:https://github.com'
+      description: 'URL 示例'
+    - key: 't:hello'
+      target: 't:hello'
+      description: '文本示例'
+
+reserved_modes:
+  - prefix: 'p:'
+    kind: preset
+    description: '预留：预设组合/流程'
+  - prefix: 'x:'
+    kind: custom
+    description: '预留：插件或自定义扩展'

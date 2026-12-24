@@ -4,7 +4,8 @@ use std::time::Duration;
 use eframe::egui;
 
 use command_block::ipc::ServerMessage;
-use command_block::pool::Pool;
+use command_block::journal;
+use command_block::pool::{Pool, PoolStatus};
 
 pub const CONNECTING: &str = "正在连接后端";
 
@@ -12,6 +13,7 @@ pub struct QueryRequest {
     pub id: u64,
     pub raw: String,
     pub cursor: usize,
+    pub execute: bool,
 }
 
 pub enum WorkerEvent {
@@ -20,6 +22,18 @@ pub enum WorkerEvent {
         id: u64,
         candidates: Vec<command_block::ipc::Candidate>,
         hint: Option<String>,
+    },
+    Done {
+        id: u64,
+    },
+    Failed {
+        id: u64,
+        message: String,
+    },
+    Stats {
+        ready: usize,
+        version: String,
+        threads: u32,
     },
 }
 
@@ -37,18 +51,32 @@ fn worker(
 ) {
     let mut pool = None;
     let mut status = String::new();
+    let mut reported = PoolStatus {
+        ready: usize::MAX,
+        version: String::new(),
+        threads: u32::MAX,
+    };
     publish(&events, &ctx, &mut status, CONNECTING.to_string());
     match Pool::start() {
         Ok(ready) => {
             pool = Some(ready);
             publish(&events, &ctx, &mut status, String::new());
+            publish_stats(pool.as_mut(), &events, &ctx, &mut reported);
         }
         Err(err) => {
             tracing::info!(role = "frontend", error = %err, "connect failed");
+            journal::note("frontend", "连接失败");
             publish(&events, &ctx, &mut status, format!("后端未连接：{err}"));
         }
     }
-    while let Some(request) = recv_latest(&requests, &mut pool, &events, &ctx, &mut status) {
+    while let Some(request) = recv_latest(
+        &requests,
+        &mut pool,
+        &events,
+        &ctx,
+        &mut status,
+        &mut reported,
+    ) {
         let mut pending = Some(request);
         let mut attempts = 0;
         while let Some(request) = pending.take() {
@@ -63,6 +91,7 @@ fn worker(
                     Ok(ready) => pool = Some(ready),
                     Err(err) => {
                         tracing::info!(role = "frontend", error = %err, attempt = attempts, "connect failed");
+                        journal::note("frontend", "连接失败");
                         publish(&events, &ctx, &mut status, format!("后端未连接：{err}"));
                         std::thread::sleep(Duration::from_millis(200));
                         pending = Some(latest(request, &requests));
@@ -74,7 +103,30 @@ fn worker(
                 pending = Some(request);
                 continue;
             };
-            match pool.query(request.id, &request.raw, request.cursor) {
+            let reply = if request.execute {
+                pool.execute(request.id, &request.raw)
+            } else {
+                pool.query(request.id, &request.raw, request.cursor)
+            };
+            match reply {
+                Ok(ServerMessage::Executed { id, message }) => {
+                    tracing::info!(role = "frontend", outcome = %message, "executed");
+                    journal::note(
+                        "frontend",
+                        if message.is_empty() {
+                            "执行"
+                        } else {
+                            &message
+                        },
+                    );
+                    let _ = events.send(WorkerEvent::Done { id });
+                    ctx.request_repaint();
+                }
+                Ok(ServerMessage::Error { id, message }) if request.execute => {
+                    journal::note("frontend", "执行失败");
+                    let _ = events.send(WorkerEvent::Failed { id, message });
+                    ctx.request_repaint();
+                }
                 Ok(reply) => match map_reply(reply) {
                     WorkerEvent::Results {
                         id,
@@ -92,6 +144,9 @@ fn worker(
                     WorkerEvent::Status(message) => {
                         publish(&events, &ctx, &mut status, message);
                     }
+                    WorkerEvent::Done { .. }
+                    | WorkerEvent::Failed { .. }
+                    | WorkerEvent::Stats { .. } => {}
                 },
                 Err(err) => {
                     tracing::info!(role = "frontend", error = %err, attempt = attempts, "query failed");
@@ -114,6 +169,7 @@ fn recv_latest(
     events: &mpsc::Sender<WorkerEvent>,
     ctx: &egui::Context,
     status: &mut String,
+    reported: &mut PoolStatus,
 ) -> Option<QueryRequest> {
     loop {
         match requests.recv_timeout(Duration::from_millis(500)) {
@@ -129,11 +185,34 @@ fn recv_latest(
                         status.clone()
                     };
                     publish(events, ctx, status, next);
+                    publish_stats(Some(pool), events, ctx, reported);
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
+}
+
+fn publish_stats(
+    pool: Option<&mut Pool>,
+    events: &mpsc::Sender<WorkerEvent>,
+    ctx: &egui::Context,
+    reported: &mut PoolStatus,
+) {
+    let Some(pool) = pool else {
+        return;
+    };
+    let next = pool.status();
+    if next == *reported {
+        return;
+    }
+    *reported = next.clone();
+    let _ = events.send(WorkerEvent::Stats {
+        ready: next.ready,
+        version: next.version,
+        threads: next.threads,
+    });
+    ctx.request_repaint();
 }
 
 fn map_reply(reply: ServerMessage) -> WorkerEvent {

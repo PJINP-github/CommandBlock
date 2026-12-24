@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{Listener, ListenerNonblockingMode, Stream};
 
+use crate::engine::{self, SystemOpener};
 use crate::ipc::{self, Candidate, ClientMessage, DomainKind, IpcError, ServerMessage};
 use crate::runtime::{self, AppState, CANCELLED, Runtime, TIMED_OUT};
 
@@ -62,6 +63,7 @@ pub fn run(socket: &str) -> Result<(), IpcError> {
         socket,
         "listening"
     );
+    crate::journal::note("backend", "监听");
     let stop = Arc::new(AtomicBool::new(false));
     serve(listener, stop)
 }
@@ -72,6 +74,13 @@ fn control_reply(state: &AppState, message: ClientMessage) -> Reply {
             message: ServerMessage::Error {
                 id,
                 message: "查询必须进入线程池".to_string(),
+            },
+            shutdown: false,
+        },
+        ClientMessage::Execute { id, .. } => Reply {
+            message: ServerMessage::Error {
+                id,
+                message: "执行必须进入线程池".to_string(),
             },
             shutdown: false,
         },
@@ -115,7 +124,11 @@ fn perform_query(state: &AppState, id: u64, raw: &str, latest: &AtomicU64) -> Se
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (candidates, hint) = state.search_cached(raw, search);
+    let (candidates, hint) = if engine::parse(&state.shortcuts, raw).is_plain() {
+        state.search_cached(raw, search)
+    } else {
+        engine::query(&state.shortcuts, raw)
+    };
     if latest.load(Ordering::Acquire) != id {
         return ServerMessage::Error {
             id,
@@ -133,6 +146,28 @@ fn perform_query(state: &AppState, id: u64, raw: &str, latest: &AtomicU64) -> Se
         id,
         candidates,
         hint,
+    }
+}
+
+fn perform_execute(state: &AppState, id: u64, raw: &str) -> ServerMessage {
+    match engine::execute(&state.shortcuts, raw, &SystemOpener) {
+        Ok(message) => {
+            tracing::info!(role = "backend", outcome = %message, "execute");
+            crate::journal::note(
+                "backend",
+                if message.is_empty() {
+                    "执行"
+                } else {
+                    &message
+                },
+            );
+            ServerMessage::Executed { id, message }
+        }
+        Err(message) => {
+            tracing::info!(role = "backend", "execute failed");
+            crate::journal::note("backend", "执行失败");
+            ServerMessage::Error { id, message }
+        }
     }
 }
 
@@ -197,6 +232,7 @@ pub fn serve(listener: Listener, stop: Arc<AtomicBool>) -> Result<(), IpcError> 
     }
     runtime.shutdown();
     tracing::info!(role = "backend", "stopped");
+    crate::journal::note("backend", "退出");
     outcome
 }
 
@@ -233,6 +269,25 @@ fn client_session(stream: Stream, runtime: Arc<Runtime>, stop: Arc<AtomicBool>) 
                     let state = Arc::clone(&runtime.state);
                     runtime.submit(move || {
                         let reply = perform_query(&state, id, &raw, &latest);
+                        let _ = write_shared(&stream, &write_lock, &reply);
+                    })
+                };
+                if !queued {
+                    let reply = ServerMessage::Error {
+                        id,
+                        message: "后端正在关闭".to_string(),
+                    };
+                    let _ = write_shared(&stream, &write_lock, &reply);
+                    break;
+                }
+            }
+            ClientMessage::Execute { id, candidate_id } => {
+                let queued = {
+                    let stream = Arc::clone(&stream);
+                    let write_lock = Arc::clone(&write_lock);
+                    let state = Arc::clone(&runtime.state);
+                    runtime.submit(move || {
+                        let reply = perform_execute(&state, id, &candidate_id);
                         let _ = write_shared(&stream, &write_lock, &reply);
                     })
                 };
