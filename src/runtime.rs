@@ -55,7 +55,7 @@ impl AppState {
                 query_timeout: QUERY_TIMEOUT,
             },
             index_status: "empty".to_string(),
-            actions: Vec::new(),
+            actions: crate::actions::ids(),
             cache: Mutex::new(HashMap::new()),
             query_delay,
             shortcuts,
@@ -361,6 +361,7 @@ mod tests {
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
         assert!(text.contains("empty"), "{text}");
         assert!(text.contains("\"threads\":2"), "{text}");
+        assert!(text.contains("\"actions\":5"), "{text}");
         let _ = std::fs::remove_file(path);
         assert_eq!(state.config.workers, 2);
     }

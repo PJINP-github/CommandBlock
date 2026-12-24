@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -21,6 +22,8 @@ pub struct Shortcuts {
     reserved: Vec<ReservedMode>,
     allow_shell: bool,
     require_confirm_for_shell: bool,
+    shell_allow: Vec<String>,
+    action_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +286,104 @@ pub fn query(shortcuts: &Shortcuts, raw: &str) -> (Vec<Candidate>, Option<String
     }
 }
 
+pub fn completion_suffix(
+    shortcuts: &Shortcuts,
+    history: &[crate::journal::OpenHit],
+    raw: &str,
+) -> Option<String> {
+    let parsed = parse(shortcuts, raw);
+    let QueryKind::Domain(kind) = &parsed.kind else {
+        return None;
+    };
+    // One character after the colon is the preview. An empty body, or a body that
+    // already contains an argument, has nothing to paint.
+    if parsed.body.chars().count() < 1 || parsed.body.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let mut names: Vec<(String, i32)> = Vec::new();
+    let mut push = |name: &str, score: i32| {
+        let name = name.trim();
+        if name.is_empty() || name.contains('\\') || name.contains('/') || name.contains(":/") {
+            return;
+        }
+        if let Some(slot) = names.iter_mut().find(|item| item.0 == name) {
+            slot.1 = slot.1.max(score);
+        } else {
+            names.push((name.to_string(), score));
+        }
+    };
+    match kind.as_str() {
+        "file" => {
+            for item in &shortcuts.files {
+                push(&item.alias, 100);
+            }
+        }
+        "folder" => {
+            for item in &shortcuts.folders {
+                push(&item.alias, 100);
+            }
+        }
+        "app" => {
+            for item in &shortcuts.apps {
+                push(&item.alias, 100);
+            }
+        }
+        "action" => {
+            for action in crate::actions::all() {
+                push(action.id(), 100);
+                for alias in action.aliases() {
+                    push(alias, 100);
+                }
+            }
+        }
+        _ => {}
+    }
+    for alias in &shortcuts.aliases {
+        if let Some(body) = strip_prefix_loose(
+            &alias.key,
+            &parsed.prefix,
+            shortcuts.settings.case_sensitive,
+        ) {
+            push(body, 100);
+        }
+    }
+    let history_kind = match kind.as_str() {
+        "file" => "文件",
+        "folder" => "文件夹",
+        "app" => "应用",
+        "url" => "链接",
+        "action" => "动作",
+        "text" => "文本",
+        _ => "",
+    };
+    for hit in history {
+        if hit.kind == history_kind {
+            push(
+                &hit.name,
+                1_000 + i32::try_from(hit.count).unwrap_or(i32::MAX) * 10,
+            );
+        }
+    }
+    names.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    let case_sensitive = shortcuts.settings.case_sensitive;
+    for (name, _) in &names {
+        if !starts_with_loose(name, &parsed.body, case_sensitive) {
+            continue;
+        }
+        let rest = remainder(name, &parsed.body);
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(rest);
+    }
+    None
+}
+
+pub fn is_run_action(shortcuts: &Shortcuts, raw: &str) -> bool {
+    let parsed = parse(shortcuts, raw);
+    matches!(prepare_query(shortcuts, &parsed), Ok(Outcome::RunAction(_)))
+}
+
 pub fn execute(shortcuts: &Shortcuts, raw: &str, opener: &dyn Opener) -> Result<String, String> {
     let parsed = parse(shortcuts, raw);
     if parsed.is_plain() {
@@ -494,15 +595,16 @@ fn dispatch(
             Ok("copy_text".to_string())
         }
         Outcome::ShowMessage(text) => Ok(text),
-        Outcome::RunAction(name) => {
-            if name.eq_ignore_ascii_case("shell") && !shortcuts.allow_shell {
-                return Err("已禁止 shell 动作".to_string());
-            }
-            if name.eq_ignore_ascii_case("shell") && shortcuts.require_confirm_for_shell {
-                return Err("shell 动作需要确认，当前界面不能确认".to_string());
-            }
-            Err(format!("动作尚未实现：{name}"))
-        }
+        Outcome::RunAction(body) => crate::actions::call(
+            &crate::actions::ActionContext {
+                opener,
+                allow_shell: shortcuts.allow_shell,
+                confirm_shell: shortcuts.require_confirm_for_shell,
+                shell_allow: &shortcuts.shell_allow,
+            },
+            &body,
+            shortcuts.settings.case_sensitive,
+        ),
     }
 }
 
@@ -574,6 +676,39 @@ fn is_drive_path(body: &str) -> bool {
 fn is_http(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn strip_prefix_loose<'a>(text: &'a str, prefix: &str, case_sensitive: bool) -> Option<&'a str> {
+    if !starts_with_loose(text, prefix, case_sensitive) {
+        return None;
+    }
+    let mut chars = text.chars();
+    for _ in prefix.chars() {
+        chars.next();
+    }
+    Some(chars.as_str())
+}
+
+fn starts_with_loose(text: &str, prefix: &str, case_sensitive: bool) -> bool {
+    let mut text = text.chars();
+    for ch in prefix.chars() {
+        let Some(next) = text.next() else {
+            return false;
+        };
+        let matched = if case_sensitive {
+            next == ch
+        } else {
+            next.eq_ignore_ascii_case(&ch)
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn remainder(text: &str, prefix: &str) -> String {
+    text.chars().skip(prefix.chars().count()).collect()
 }
 
 fn same(shortcuts: &Shortcuts, left: &str, right: &str) -> bool {
@@ -698,7 +833,7 @@ fn read_config_text() -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn spawn(mut command: Command) -> Result<(), String> {
+pub(crate) fn spawn(mut command: Command) -> Result<(), String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -737,6 +872,10 @@ impl Shortcuts {
         self.aliases.len()
     }
 
+    pub fn action_timeout(&self) -> Duration {
+        self.action_timeout
+    }
+
     fn from_raw(raw: RawFile) -> Self {
         let settings = raw.settings;
         let mut domains = builtin_domains();
@@ -751,6 +890,8 @@ impl Shortcuts {
         Self {
             allow_shell: settings.action.allow_shell,
             require_confirm_for_shell: settings.action.require_confirm_for_shell,
+            shell_allow: settings.action.shell_allow,
+            action_timeout: Duration::from_millis(settings.action.timeout_ms.clamp(100, 5_000)),
             settings: Settings {
                 expand_env: settings.expand_env,
                 case_sensitive: settings.case_sensitive,
@@ -892,19 +1033,29 @@ impl Default for RawSettings {
 
 #[derive(Debug, Deserialize)]
 struct RawActionSettings {
+    #[serde(default = "default_action_timeout")]
+    timeout_ms: u64,
     #[serde(default)]
     allow_shell: bool,
     #[serde(default = "yes")]
     require_confirm_for_shell: bool,
+    #[serde(default)]
+    shell_allow: Vec<String>,
 }
 
 impl Default for RawActionSettings {
     fn default() -> Self {
         Self {
+            timeout_ms: default_action_timeout(),
             allow_shell: false,
             require_confirm_for_shell: true,
+            shell_allow: Vec::new(),
         }
     }
+}
+
+fn default_action_timeout() -> u64 {
+    5_000
 }
 
 fn yes() -> bool {
@@ -1156,7 +1307,7 @@ mod tests {
                 .is_empty()
         );
         let err = execute(&shortcuts, "m:mihomo", &opener).unwrap_err();
-        assert!(err.contains("动作尚未实现"), "{err}");
+        assert!(err.contains("未找到动作"), "{err}");
         let url = execute(&shortcuts, "u:github", &opener).unwrap();
         assert_eq!(url, "open_url");
         assert_eq!(
@@ -1182,5 +1333,151 @@ mod tests {
         let opener = MemoryOpener::new();
         let err = execute(&shortcuts, "m:shell", &opener).unwrap_err();
         assert!(err.contains("已禁止 shell"), "{err}");
+        let allowed = parse_document(
+            "settings:\n  action:\n    allow_shell: true\n    require_confirm_for_shell: false\n",
+        )
+        .expect("yaml");
+        let err = execute(&allowed, "m:shell echo hi", &opener).unwrap_err();
+        assert!(err.contains("不在 shell 白名单"), "{err}");
+        let confirmed = parse_document(
+            "settings:\n  action:\n    allow_shell: true\n    require_confirm_for_shell: true\n",
+        )
+        .expect("yaml");
+        let err = execute(&confirmed, "m:run_shell echo hi", &opener).unwrap_err();
+        assert!(err.contains("需要确认"), "{err}");
+    }
+
+    #[test]
+    fn builtin_actions_open_copy_and_keep_the_router() {
+        let dir = std::env::temp_dir().join(format!("command-block-action-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let shortcuts = Shortcuts::builtin();
+        let opener = MemoryOpener::new();
+        assert_eq!(
+            execute(
+                &shortcuts,
+                &format!("m:open_file \"{}\"", file.display()),
+                &opener
+            )
+            .unwrap(),
+            "open_file"
+        );
+        assert_eq!(
+            execute(
+                &shortcuts,
+                &format!("m:open_folder \"{}\"", dir.display()),
+                &opener
+            )
+            .unwrap(),
+            "open_folder"
+        );
+        assert_eq!(
+            execute(&shortcuts, "m:open_url https://example.com/a", &opener).unwrap(),
+            "open_url"
+        );
+        assert_eq!(
+            execute(&shortcuts, r#"m:copy "hello world""#, &opener).unwrap(),
+            "copy_text"
+        );
+        assert_eq!(
+            opener.copied.lock().unwrap_or_else(|err| err.into_inner())[0],
+            "hello world"
+        );
+        let missing = execute(&shortcuts, "m:open_file", &opener).unwrap_err();
+        assert!(missing.contains("需要文件路径"), "{missing}");
+        let bad_url = execute(&shortcuts, "m:url ftp://example.com", &opener).unwrap_err();
+        assert!(bad_url.contains("http"), "{bad_url}");
+        assert!(is_run_action(&shortcuts, "m:copy hi"));
+        assert!(!is_run_action(&shortcuts, "f:note"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_prefers_history_and_hides_when_it_stops_matching() {
+        let shortcuts = parse_document(
+            "shortcuts:\n  folders:\n    - alias: mihomo\n      path: mihomo\n    - alias: mijo\n      path: mijo\n    - alias: hos\n      path: hos\nshortcut_index:\n  aliases:\n    - key: 'd:mihomo'\n      target: 'd:mihomo'\n",
+        )
+        .expect("yaml");
+        let history = [crate::journal::OpenHit {
+            kind: "文件夹".to_string(),
+            name: "mihomo".to_string(),
+            count: 4,
+        }];
+        assert_eq!(
+            completion_suffix(&shortcuts, &history, "d:m").as_deref(),
+            Some("ihomo")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "d:m").as_deref(),
+            Some("ihomo")
+        );
+        assert_eq!(completion_suffix(&shortcuts, &history, "d:z"), None);
+        assert_eq!(completion_suffix(&shortcuts, &history, "d:mihomo"), None);
+        assert_eq!(completion_suffix(&shortcuts, &history, "记事本"), None);
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "m:c").as_deref(),
+            Some("opy")
+        );
+        assert_eq!(completion_suffix(&shortcuts, &history, "d:"), None);
+    }
+
+    #[test]
+    fn completion_previews_every_domain_after_one_character() {
+        let shortcuts =
+            parse_document(include_str!("../data/setting/config.yaml")).expect("config");
+        let history = [crate::journal::OpenHit {
+            kind: "文件夹".to_string(),
+            name: "Mihomo".to_string(),
+            count: 3,
+        }];
+        assert_eq!(
+            completion_suffix(&shortcuts, &history, "d:m").as_deref(),
+            Some("ihomo")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "d:m").as_deref(),
+            Some("ihomo")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "f:r").as_deref(),
+            Some("eadme")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "f:m").as_deref(),
+            Some("ihomo-readme")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "a:c").as_deref(),
+            Some("ode")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "m:c").as_deref(),
+            Some("opy")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "m:o").as_deref(),
+            Some("pen_file")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "m:m").as_deref(),
+            Some("ihomo")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "u:g").as_deref(),
+            Some("ithub")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "t:h").as_deref(),
+            Some("ello")
+        );
+        assert_eq!(completion_suffix(&shortcuts, &[], "d:"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "f:"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "a:"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "m:"), None);
+        assert_eq!(completion_suffix(&shortcuts, &history, "d:z"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "记事本"), None);
     }
 }

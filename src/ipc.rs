@@ -10,6 +10,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const SOCKET_NAME: &str = "command-block";
 pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_millis(1000);
+pub const EXECUTE_TIMEOUT: Duration = Duration::from_millis(6_000);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

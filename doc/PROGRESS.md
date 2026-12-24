@@ -90,7 +90,7 @@ cargo clippy --bin cb-backend --no-default-features -- -D warnings
 
 ## v0.4 多模态响应与快捷方式
 
-状态：已编译，等待手动验收。认可前不开始 v0.5。
+状态：已通过。
 
 ### 范围
 
@@ -128,5 +128,44 @@ cargo clippy --bin cb-backend --no-default-features -- -D warnings
 
 ### 未做
 
-- 真实 `.rs` 动作、Tab 补全、文件索引、语音。这些从 v0.5 起。
+- Tab 补全、文件索引、语音。这些从 v0.6 起。
 - 配置里的示例路径可以不存在。不存在时按第 3 项显示错误，不算解析失败。
+
+## v0.5 子模块 `.rs` 动作
+
+状态：已编译，等待手动验收。认可前不开始 v0.6。
+
+### 范围
+
+- 动作在 `src/actions/`。新动作是一个新文件，再在 `all()` 里加一行。引擎路由不用改。
+- `m:copy hello world` 复制文本。`m:open_file`、`m:open_folder`、`m:open_url` 打开对应目标。引号用来包住带空格的参数。
+- 找不到的动作返回「未找到动作」。`m:mihomo` 仍然指向不存在的 `open_mihomo`。
+- `m:shell` 默认拒绝。要运行必须打开 `allow_shell`、关闭确认，并且命令整段写在 `shell_allow`。日志不记命令内容。
+- 动作超过配置的 `timeout_ms`（最多 5 秒）返回「动作超时」，不占死整个后端。查询超时仍是 500 毫秒。
+- 版本号 `0.5.0`。协议仍是 1。不实现 Tab、文件索引、WASM 或 Rhai。
+
+### 编译
+
+```text
+cargo test --all-targets -- --test-threads=1
+cargo clippy --all-targets -- -D warnings
+cargo clippy --bin cb-backend --no-default-features -- -D warnings
+```
+
+42 个测试通过（库 36，前端 6），clippy 无警告。
+
+### 请你手动看的项
+
+1. 结束旧的 `command_block` 进程后重新运行。`/panel` 里前端和后端版本都是 `0.5.0`。
+2. 输入 `m:copy hello world`，按回车。输入框隐藏。剪贴板里是 `hello world`。
+3. 输入 `m:open_file C:\一个不存在的路径`，按回车。输入框不隐藏，右端是「路径不存在」开头的字。
+4. 输入 `m:shell echo hi`，按回车。输入框不隐藏，右端有「已禁止」。没有命令行窗口。
+5. 输入 `m:mihomo`，按回车。右端是「未找到动作」开头的字。
+6. 普通文字、`f:`、`d:`、`a:`、`u:`、`t:` 和 `/panel` 仍按 v0.4 的方式工作。
+7. `/panel` 四格一样大，日志和统计都完整落在格子里。
+8. 先结束旧的命令方块进程再打开。淡色补全不是只认 `mihomo`。冒号后再输入一个字符就会预提示：`d:m` 后面是 `ihomo`，`f:r` 后面是 `eadme`，`a:c` 后面是 `ode`，`m:c` 后面是 `opy`。按 Tab 接受这一段。改成对不上的字母后，淡字消失。只输 `d:` 时还不显示。
+
+### 未做
+
+- Tab 补全、文件索引、语音。这些从 v0.6 起。
+- 白名单里的 shell 命令会启动，但默认配置到不了那一步。本阶段没有运行期插件。

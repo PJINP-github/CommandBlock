@@ -150,7 +150,17 @@ fn perform_query(state: &AppState, id: u64, raw: &str, latest: &AtomicU64) -> Se
 }
 
 fn perform_execute(state: &AppState, id: u64, raw: &str) -> ServerMessage {
-    match engine::execute(&state.shortcuts, raw, &SystemOpener) {
+    let result = if engine::is_run_action(&state.shortcuts, raw) {
+        let shortcuts = state.shortcuts.clone();
+        let raw = raw.to_string();
+        let timeout = state.shortcuts.action_timeout();
+        crate::actions::wait_for(timeout, move || {
+            engine::execute(&shortcuts, &raw, &SystemOpener)
+        })
+    } else {
+        engine::execute(&state.shortcuts, raw, &SystemOpener)
+    };
+    match result {
         Ok(message) => {
             tracing::info!(role = "backend", outcome = %message, "execute");
             crate::journal::note(

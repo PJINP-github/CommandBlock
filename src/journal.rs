@@ -37,35 +37,21 @@ pub fn open_stats() -> (Vec<OpenHit>, Vec<OpenHit>) {
     summarize(&lines)
 }
 
-pub fn summarize(lines: &[String]) -> (Vec<OpenHit>, Vec<OpenHit>) {
-    let mut parsed = Vec::new();
-    for line in lines {
-        let Some((kind, name)) = line.split_once(' ') else {
-            continue;
-        };
-        if kind.is_empty() || name.is_empty() {
-            continue;
-        }
-        parsed.push((kind.to_string(), name.to_string()));
-    }
-    let mut counts: Vec<((String, String), usize, usize)> = Vec::new();
-    for (index, (kind, name)) in parsed.iter().enumerate() {
-        if let Some(slot) = counts
-            .iter_mut()
-            .find(|item| item.0.0 == *kind && item.0.1 == *name)
-        {
-            slot.1 += 1;
-            slot.2 = index;
-        } else {
-            counts.push(((kind.clone(), name.clone()), 1, index));
-        }
-    }
-    counts.sort_by(|left, right| right.1.cmp(&left.1).then(right.2.cmp(&left.2)));
-    let top = counts
-        .into_iter()
-        .take(3)
-        .map(|((kind, name), count, _)| OpenHit { kind, name, count })
+pub fn open_counts() -> Vec<OpenHit> {
+    let Ok(text) = std::fs::read_to_string(crate::paths::temp_dir().join("opens.log")) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.to_string())
         .collect();
+    rank_opens(&parse_open_lines(&lines))
+}
+
+pub fn summarize(lines: &[String]) -> (Vec<OpenHit>, Vec<OpenHit>) {
+    let parsed = parse_open_lines(lines);
+    let top = rank_opens(&parsed).into_iter().take(3).collect();
     let latest = parsed
         .iter()
         .rev()
@@ -80,6 +66,40 @@ pub fn summarize(lines: &[String]) -> (Vec<OpenHit>, Vec<OpenHit>) {
         })
         .collect();
     (top, latest)
+}
+
+fn parse_open_lines(lines: &[String]) -> Vec<(String, String)> {
+    let mut parsed = Vec::new();
+    for line in lines {
+        let Some((kind, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if kind.is_empty() || name.is_empty() {
+            continue;
+        }
+        parsed.push((kind.to_string(), name.to_string()));
+    }
+    parsed
+}
+
+fn rank_opens(parsed: &[(String, String)]) -> Vec<OpenHit> {
+    let mut counts: Vec<((String, String), usize, usize)> = Vec::new();
+    for (index, (kind, name)) in parsed.iter().enumerate() {
+        if let Some(slot) = counts
+            .iter_mut()
+            .find(|item| item.0.0 == *kind && item.0.1 == *name)
+        {
+            slot.1 += 1;
+            slot.2 = index;
+        } else {
+            counts.push(((kind.clone(), name.clone()), 1, index));
+        }
+    }
+    counts.sort_by(|left, right| right.1.cmp(&left.1).then(right.2.cmp(&left.2)));
+    counts
+        .into_iter()
+        .map(|((kind, name), count, _)| OpenHit { kind, name, count })
+        .collect()
 }
 
 pub fn tail(limit: usize) -> Vec<String> {

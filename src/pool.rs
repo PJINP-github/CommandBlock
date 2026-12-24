@@ -260,7 +260,12 @@ impl Pool {
             .stream
             .as_mut()
             .ok_or(IpcError::Disconnected)?;
-        ipc::roundtrip(stream, message, ipc::RESPONSE_TIMEOUT)
+        let timeout = if matches!(message, ClientMessage::Execute { .. }) {
+            ipc::EXECUTE_TIMEOUT
+        } else {
+            ipc::RESPONSE_TIMEOUT
+        };
+        ipc::roundtrip(stream, message, timeout)
     }
 
     fn spawn_one(&mut self, stamp: ExeStamp) -> Result<(), IpcError> {

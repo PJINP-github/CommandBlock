@@ -16,6 +16,7 @@ settings:
     timeout_ms: 5000
     allow_shell: false
     require_confirm_for_shell: true
+    shell_allow: []
   resolve_order:
     - alias
     - shortcut
@@ -68,7 +69,7 @@ shortcuts:
       open: default
       description: 'VS Code'
 
-# 动作定义留给后续阶段。这里只保留空列表。
+# 动作在 src/actions 里登记。这个列表不注册 Rust 动作。
 actions:
   definitions: []
 

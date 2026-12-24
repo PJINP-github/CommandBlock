@@ -13,7 +13,9 @@ const INPUT_HEIGHT: f32 = 56.0;
 const QUERY_DEBOUNCE: Duration = Duration::from_millis(30);
 const BLUR_HIDE_DELAY: Duration = Duration::from_millis(150);
 const HINT_CHARS: usize = 10;
-const PANEL_SIZE: egui::Vec2 = egui::vec2(560.0, 292.0);
+const PANEL_SIZE: egui::Vec2 = egui::vec2(640.0, 360.0);
+const PANEL_ROW: f32 = 168.0;
+const PANEL_GAP: f32 = 8.0;
 const FRONT_LOG: egui::Color32 = egui::Color32::from_rgb(121, 184, 255);
 const FAIL_LOG: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
@@ -85,6 +87,8 @@ pub struct CommandBlockApp {
     backend_ready: usize,
     backend_version: String,
     backend_threads: u32,
+    ghost: Option<String>,
+    ghost_query: String,
 }
 
 impl CommandBlockApp {
@@ -125,6 +129,8 @@ impl CommandBlockApp {
             backend_ready: 0,
             backend_version: String::new(),
             backend_threads: 0,
+            ghost: None,
+            ghost_query: String::new(),
         }
     }
 
@@ -346,6 +352,18 @@ impl CommandBlockApp {
             move |ui, _class| draw_panel(ui, ready, &version, threads, &close, &placed),
         );
     }
+
+    fn refresh_ghost(&mut self) {
+        if self.ghost_query == self.query {
+            return;
+        }
+        self.ghost_query.clone_from(&self.query);
+        self.ghost = command_block::engine::completion_suffix(
+            &command_block::engine::load_shortcuts(),
+            &command_block::journal::open_counts(),
+            &self.query,
+        );
+    }
 }
 
 fn is_panel_command(query: &str) -> bool {
@@ -394,41 +412,51 @@ fn draw_panel(
         .fill(BACKGROUND)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.columns(2, |columns| {
-                region(&mut columns[0], "前端", |ui| {
+            card_row(
+                ui,
+                "前端",
+                "后端",
+                |ui| {
                     metric(ui, "前端", env!("CARGO_PKG_VERSION"), VALUE);
                     metric(ui, "后端", &version, VALUE);
                     metric(ui, "个数", &ready.to_string(), count_color);
-                });
-                region(&mut columns[1], "后端", |ui| {
+                },
+                |ui| {
                     metric(ui, "版本", &version, VALUE);
                     metric(ui, "就绪", &ready.to_string(), count_color);
                     metric(ui, "线程", &threads.to_string(), VALUE);
                     metric(ui, "状态", &state, log_color(&format!("backend {state}")));
-                });
-            });
-            ui.add_space(6.0);
-            ui.columns(2, |columns| {
-                region(&mut columns[0], "日志", |ui| {
+                },
+            );
+            ui.add_space(PANEL_GAP);
+            card_row(
+                ui,
+                "日志",
+                "统计",
+                |ui| {
                     if lines.is_empty() {
-                        ui.label(egui::RichText::new("无日志").size(11.0).color(MUTED));
+                        faint(ui, "无日志");
                     } else {
-                        for line in &lines {
-                            ui.label(
-                                egui::RichText::new(line)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(log_color(line)),
+                        for line in lines.iter().take(6) {
+                            let color = log_color(line);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(color),
+                                )
+                                .truncate(),
                             );
                         }
                     }
-                });
-                region(&mut columns[1], "统计", |ui| {
+                },
+                |ui| {
                     if frequent.is_empty() && latest.is_empty() {
-                        ui.label(egui::RichText::new("无记录").size(11.0).color(MUTED));
+                        faint(ui, "无记录");
                         return;
                     }
-                    ui.label(egui::RichText::new("最多").size(10.0).color(MUTED));
+                    faint(ui, "最多");
                     for hit in frequent.iter().take(3) {
                         stat_line(
                             ui,
@@ -436,38 +464,77 @@ fn draw_panel(
                             &hit.count.to_string(),
                         );
                     }
-                    ui.label(egui::RichText::new("最近").size(10.0).color(MUTED));
+                    faint(ui, "最近");
                     for hit in latest.iter().take(2) {
-                        ui.label(
-                            egui::RichText::new(format!("{} {}", hit.kind, hit.name))
-                                .size(11.0)
-                                .color(VALUE),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("{} {}", hit.kind, hit.name))
+                                    .size(11.0)
+                                    .color(VALUE),
+                            )
+                            .truncate(),
                         );
                     }
-                });
-            });
+                },
+            );
         });
 }
 
+fn card_row(
+    ui: &mut egui::Ui,
+    left_title: &str,
+    right_title: &str,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let gap = PANEL_GAP;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PANEL_ROW), egui::Sense::hover());
+    let card_width = ((width - gap) / 2.0).max(0.0);
+    let left_rect = egui::Rect::from_min_size(rect.min, egui::vec2(card_width, PANEL_ROW));
+    let right_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + card_width + gap, rect.top()),
+        egui::vec2(card_width, PANEL_ROW),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        region(ui, left_title, left);
+    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+        region(ui, right_title, right);
+    });
+}
+
 fn region(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
+    let outer = ui.available_size();
+    let frame = egui::Frame::new()
         .fill(egui::Color32::from_rgb(22, 22, 24))
         .stroke(egui::Stroke::new(1.0, BORDER))
         .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_min_height(108.0);
-            ui.label(egui::RichText::new(title).size(10.0).color(MUTED));
-            body(ui);
-        });
+        .inner_margin(egui::Margin::symmetric(10, 8));
+    let inner = egui::vec2((outer.x - 22.0).max(0.0), (outer.y - 18.0).max(0.0));
+    frame.show(ui, |ui| {
+        ui.set_min_size(inner);
+        ui.set_max_size(inner);
+        ui.set_clip_rect(ui.max_rect());
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(egui::RichText::new(title).size(11.0).color(MUTED));
+        body(ui);
+    });
+}
+
+fn faint(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(11.0).color(MUTED));
 }
 
 fn stat_line(ui: &mut egui::Ui, label: &str, count: &str) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.0).color(VALUE));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(count).size(11.0).color(READY));
-        });
+        let count_width = 28.0;
+        let name_width = (ui.available_width() - count_width).max(0.0);
+        ui.add_sized(
+            [name_width, 16.0],
+            egui::Label::new(egui::RichText::new(label).size(11.0).color(VALUE)).truncate(),
+        );
+        ui.label(egui::RichText::new(count).size(11.0).color(READY));
     });
 }
 
@@ -557,6 +624,14 @@ impl eframe::App for CommandBlockApp {
             ctx.request_repaint_after(BLUR_HIDE_DELAY);
         }
 
+        let tab = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+        if tab && let Some(suffix) = self.ghost.clone() {
+            self.query.push_str(&suffix);
+            self.ghost = None;
+            self.ghost_query.clear();
+            self.debounce_at = Some(Instant::now() + QUERY_DEBOUNCE);
+            ctx.request_repaint_after(QUERY_DEBOUNCE);
+        }
         let hint = self
             .visible_error()
             .map(clip_hint)
@@ -565,7 +640,7 @@ impl eframe::App for CommandBlockApp {
             .fill(BACKGROUND)
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
-                let response = ui
+                let output = ui
                     .horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let hint_width = hint.as_deref().map(|text| measure_hint(ui, text));
@@ -573,27 +648,38 @@ impl eframe::App for CommandBlockApp {
                             Some(width) => (ui.available_width() - width - 12.0).max(80.0),
                             None => ui.available_width(),
                         };
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .hint_text("输入命令")
-                                .font(egui::TextStyle::Body)
-                                .desired_width(editor_width)
-                                .return_key(None)
-                                .frame(egui::Frame::NONE),
-                        );
+                        let output = egui::TextEdit::singleline(&mut self.query)
+                            .hint_text("输入命令")
+                            .font(egui::TextStyle::Body)
+                            .desired_width(editor_width)
+                            .return_key(None)
+                            .frame(egui::Frame::NONE)
+                            .show(ui);
                         if let Some(text) = &hint {
                             ui.label(egui::RichText::new(text).size(13.0).color(STATUS_COLOR));
                         }
-                        response
+                        output
                     })
                     .inner;
-                if response.changed() {
+                if tab {
+                    let mut state = output.state.clone();
+                    let cursor = egui::text::CCursor::end_of_str(&self.query);
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                    state.store(ui.ctx(), output.response.id);
+                }
+                if output.response.changed() {
                     if is_panel_command(&self.query) {
                         self.open_panel();
                     }
                     self.debounce_at = Some(Instant::now() + QUERY_DEBOUNCE);
                     ctx.request_repaint_after(QUERY_DEBOUNCE);
+                    self.ghost_query.clear();
                 }
+                self.refresh_ghost();
+                paint_ghost(ui, &output, self.ghost.as_deref(), &self.query);
+                let response = output.response;
                 self.cursor = self.query.chars().count();
                 if self.focus_window || hint.is_some() {
                     response.request_focus();
@@ -615,6 +701,66 @@ impl eframe::App for CommandBlockApp {
                 }
             });
     }
+}
+
+fn ghost_color() -> egui::Color32 {
+    const STRENGTH: f32 = 0.6;
+    let mix = |ink: u8, paper: u8| -> u8 {
+        (f32::from(ink) * STRENGTH + f32::from(paper) * (1.0 - STRENGTH)).round() as u8
+    };
+    egui::Color32::from_rgb(
+        mix(VALUE.r(), BACKGROUND.r()),
+        mix(VALUE.g(), BACKGROUND.g()),
+        mix(VALUE.b(), BACKGROUND.b()),
+    )
+}
+
+fn paint_ghost(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    ghost: Option<&str>,
+    query: &str,
+) {
+    let Some(suffix) = ghost.filter(|suffix| !suffix.is_empty()) else {
+        return;
+    };
+    let selecting = output.cursor_range.is_some_and(|range| !range.is_empty());
+    let at_end = output
+        .cursor_range
+        .is_none_or(|range| range.primary.index == egui::text::CCursor::end_of_str(query).index);
+    if selecting || !at_end {
+        return;
+    }
+    // `text_clip_rect` stops at the last typed glyph. The ghost has to use the
+    // whole field, or the suffix is clipped away at the caret.
+    let clip = output.response.rect;
+    if !clip.is_positive() {
+        return;
+    }
+    // TextEdit paints the galley at galley_pos minus the galley's own left edge.
+    // The caret uses that same origin.
+    let origin = output.galley_pos - egui::vec2(output.galley.rect.left(), 0.0);
+    let cursor = output
+        .galley
+        .pos_from_cursor(egui::text::CCursor::end_of_str(query));
+    let pos = origin + cursor.min.to_vec2();
+    let mut format = output
+        .galley
+        .job
+        .sections
+        .first()
+        .map(|section| section.format.clone())
+        .unwrap_or_else(|| egui::TextFormat {
+            font_id: egui::FontId::new(20.0, egui::FontFamily::Proportional),
+            ..Default::default()
+        });
+    format.color = ghost_color();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(suffix, 0.0, format);
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .with_clip_rect(clip.expand(1.0))
+        .galley(pos, galley, ghost_color());
 }
 
 fn clip_hint(message: &str) -> String {
@@ -724,7 +870,8 @@ fn color_to_gamma(color: egui::Color32) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::clip_hint;
+    use super::{clip_hint, paint_ghost, style_ui};
+    use eframe::egui;
 
     #[test]
     fn hint_stays_within_ten_chars() {
@@ -738,5 +885,103 @@ mod tests {
         let missing = clip_hint("路径不存在：C:\\一个不存在的路径");
         assert_eq!(missing, "路径不存在：C:\\一");
         assert!(missing.chars().count() <= 10);
+    }
+
+    #[test]
+    fn ghost_suffix_is_painted_on_the_text_line() {
+        let ctx = egui::Context::default();
+        style_ui(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 56.0),
+            )),
+            ..Default::default()
+        };
+        let mut query = "d:m".to_string();
+        let mut cursor = None;
+        for frame in 0..2 {
+            let painted = ctx.run_ui(raw.clone(), |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        let output = ui
+                            .horizontal_centered(|ui| {
+                                let output = egui::TextEdit::singleline(&mut query)
+                                    .font(egui::TextStyle::Body)
+                                    .desired_width(ui.available_width())
+                                    .frame(egui::Frame::NONE)
+                                    .show(ui);
+                                output.response.request_focus();
+                                output
+                            })
+                            .inner;
+                        cursor = output.cursor_range.map(|range| range.primary.index.0);
+                        paint_ghost(ui, &output, Some("ihomo"), &query);
+                    });
+            });
+            let texts = painted_texts(&painted);
+            painted.drop_without_applying_deltas();
+            if frame == 0 {
+                continue;
+            }
+            let ghost = texts.iter().find(|item| item.text == "ihomo");
+            let typed = texts.iter().find(|item| item.text == "d:m");
+            assert!(
+                ghost.is_some() && typed.is_some(),
+                "frame {frame} cursor={cursor:?} texts={texts:?}"
+            );
+            let ghost = ghost.expect("ghost");
+            let typed = typed.expect("typed");
+            let visible = ghost.clip.intersect(ghost.bounds);
+            assert!(
+                visible.width() > 1.0 && visible.height() > 1.0,
+                "ghost clipped away: {ghost:?}"
+            );
+            assert!(
+                ghost.bounds.min.x + 1.0 >= typed.bounds.min.x
+                    && ghost.bounds.min.x <= typed.bounds.max.x + 8.0,
+                "ghost is not after d:m: ghost={:?} typed={:?}",
+                ghost.bounds,
+                typed.bounds
+            );
+            assert!(
+                (ghost.bounds.center().y - typed.bounds.center().y).abs() < typed.bounds.height(),
+                "ghost is off the text line: ghost={:?} typed={:?}",
+                ghost.bounds,
+                typed.bounds
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct PaintedText {
+        text: String,
+        bounds: egui::Rect,
+        clip: egui::Rect,
+    }
+
+    fn painted_texts(output: &egui::FullOutput) -> Vec<PaintedText> {
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, clipped.clip_rect, &mut found);
+        }
+        found
+    }
+
+    fn collect_text(shape: &egui::Shape, clip: egui::Rect, found: &mut Vec<PaintedText>) {
+        match shape {
+            egui::Shape::Text(text) => found.push(PaintedText {
+                text: text.galley.job.text.clone(),
+                bounds: text.visual_bounding_rect(),
+                clip,
+            }),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, clip, found);
+                }
+            }
+            _ => {}
+        }
     }
 }
