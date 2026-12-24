@@ -24,6 +24,7 @@ pub struct Shortcuts {
     require_confirm_for_shell: bool,
     shell_allow: Vec<String>,
     action_timeout: Duration,
+    backend_exe: String,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +205,10 @@ impl Opener for SystemOpener {
     }
 }
 
+pub fn backend_exe_spec() -> String {
+    load_shortcuts().backend_exe
+}
+
 pub fn load_shortcuts() -> Shortcuts {
     let Some(text) = read_config_text() else {
         if config_path().is_none() {
@@ -227,6 +232,444 @@ fn config_path() -> Option<std::path::PathBuf> {
         return Some(std::path::PathBuf::from(path));
     }
     crate::paths::config_file()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    secs: u64,
+    nanos: u32,
+    len: u64,
+}
+
+impl FileStamp {
+    fn from_modified(modified: std::time::SystemTime, len: u64) -> Self {
+        let dur = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            secs: dur.as_secs(),
+            nanos: dur.subsec_nanos(),
+            len,
+        }
+    }
+}
+
+pub fn config_stamp() -> Option<FileStamp> {
+    let path = config_path()?;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp::from_modified(meta.modified().ok()?, meta.len()))
+}
+
+pub(crate) struct LoadedIndex {
+    pub shortcuts: Shortcuts,
+    pub status: &'static str,
+    pub stamp: Option<FileStamp>,
+}
+
+enum IndexPhase {
+    Open,
+    Align,
+}
+
+struct ResolvedIndex {
+    shortcuts: Shortcuts,
+    status: &'static str,
+    stamp: Option<FileStamp>,
+    write: Option<String>,
+    warn: bool,
+}
+
+/// Reads `data/temp/index.cache` first. A stamp mismatch stays on that cache until `align_index`.
+pub(crate) fn open_index() -> LoadedIndex {
+    let live_stamp = config_stamp();
+    let cache_text = read_index_cache();
+    if cache_text.is_some() {
+        let resolved = resolve_index(live_stamp, None, cache_text.as_deref(), IndexPhase::Open);
+        if resolved.status == "cache" {
+            return finish_index(resolved);
+        }
+    }
+    let live_text = read_config_text();
+    finish_index(resolve_index(
+        live_stamp,
+        live_text.as_deref(),
+        cache_text.as_deref(),
+        IndexPhase::Align,
+    ))
+}
+
+pub(crate) fn align_index() -> LoadedIndex {
+    let live_stamp = config_stamp();
+    let live_text = read_config_text();
+    let cache_text = read_index_cache();
+    finish_index(resolve_index(
+        live_stamp,
+        live_text.as_deref(),
+        cache_text.as_deref(),
+        IndexPhase::Align,
+    ))
+}
+
+fn resolve_index(
+    live_stamp: Option<FileStamp>,
+    live_text: Option<&str>,
+    cache_text: Option<&str>,
+    phase: IndexPhase,
+) -> ResolvedIndex {
+    let cached = cache_text.and_then(decode_index_cache);
+    if let Some((stamp, body)) = cached.as_ref() {
+        let fresh = live_stamp == Some(*stamp);
+        let prefer_cache = fresh || matches!(phase, IndexPhase::Open);
+        if prefer_cache && let Ok(shortcuts) = parse_document(body) {
+            return ResolvedIndex {
+                shortcuts,
+                status: "cache",
+                stamp: if live_stamp.is_none() {
+                    None
+                } else {
+                    Some(*stamp)
+                },
+                write: None,
+                warn: live_stamp.is_none(),
+            };
+        }
+    }
+    if let Some(text) = live_text
+        && let Ok(shortcuts) = parse_document(text)
+    {
+        let write = live_stamp.and_then(|stamp| {
+            let encoded = encode_index_cache(stamp, text);
+            if cache_text == Some(encoded.as_str()) {
+                None
+            } else {
+                Some(encoded)
+            }
+        });
+        return ResolvedIndex {
+            shortcuts,
+            status: "ready",
+            stamp: live_stamp,
+            write,
+            warn: false,
+        };
+    }
+    if let Some((_, body)) = cached.as_ref()
+        && let Ok(shortcuts) = parse_document(body)
+    {
+        return ResolvedIndex {
+            shortcuts,
+            status: "cache",
+            stamp: live_stamp,
+            write: None,
+            warn: true,
+        };
+    }
+    ResolvedIndex {
+        shortcuts: Shortcuts::builtin(),
+        status: "empty",
+        stamp: live_stamp,
+        write: None,
+        warn: true,
+    }
+}
+
+fn finish_index(resolved: ResolvedIndex) -> LoadedIndex {
+    if let Some(body) = resolved.write.as_deref() {
+        write_index_cache(body);
+        note_aligned();
+    }
+    if resolved.warn {
+        warn_config_once();
+    }
+    LoadedIndex {
+        shortcuts: resolved.shortcuts,
+        status: resolved.status,
+        stamp: resolved.stamp,
+    }
+}
+
+fn encode_index_cache(stamp: FileStamp, body: &str) -> String {
+    format!(
+        "cb-index 1 {} {} {}\n{body}",
+        stamp.secs, stamp.nanos, stamp.len
+    )
+}
+
+fn decode_index_cache(text: &str) -> Option<(FileStamp, String)> {
+    let (header, body) = text.split_once('\n')?;
+    let mut parts = header.trim_end_matches('\r').split_whitespace();
+    if parts.next() != Some("cb-index") || parts.next() != Some("1") {
+        return None;
+    }
+    let secs = parts.next()?.parse().ok()?;
+    let nanos = parts.next()?.parse().ok()?;
+    let len = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((FileStamp { secs, nanos, len }, body.to_string()))
+}
+
+fn index_cache_path() -> std::path::PathBuf {
+    crate::paths::temp_dir().join("index.cache")
+}
+
+fn read_index_cache() -> Option<String> {
+    std::fs::read_to_string(index_cache_path()).ok()
+}
+
+fn write_index_cache(body: &str) {
+    let dir = crate::paths::temp_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if std::fs::write(index_cache_path(), body).is_err() {
+        tracing::warn!(role = "backend", "index cache");
+    }
+}
+
+fn warn_config_once() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(role = "backend", "config unavailable");
+    #[cfg(not(test))]
+    crate::journal::note("backend", "配置不可用");
+}
+
+fn note_aligned() {
+    tracing::info!(role = "backend", "index aligned");
+    #[cfg(not(test))]
+    crate::journal::note("backend", "索引已对齐");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutKind {
+    File,
+    Folder,
+    App,
+    Url,
+    Text,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddShortcutError {
+    Duplicate,
+    EmptyAlias,
+    BadAlias,
+    EmptyTarget,
+    BadTarget,
+    Save,
+}
+
+pub fn save_new_shortcut(
+    kind: ShortcutKind,
+    alias: &str,
+    target: &str,
+) -> Result<(), AddShortcutError> {
+    let path = config_path().ok_or(AddShortcutError::Save)?;
+    let text = std::fs::read_to_string(&path).map_err(|_| AddShortcutError::Save)?;
+    let next = append_shortcut(&text, kind, alias, target)?;
+    std::fs::write(&path, next).map_err(|_| AddShortcutError::Save)?;
+    Ok(())
+}
+
+pub fn append_shortcut(
+    document: &str,
+    kind: ShortcutKind,
+    alias: &str,
+    target: &str,
+) -> Result<String, AddShortcutError> {
+    let alias = alias.trim();
+    let target = target.trim();
+    if alias.is_empty() {
+        return Err(AddShortcutError::EmptyAlias);
+    }
+    if !alias_chars_ok(alias) {
+        return Err(AddShortcutError::BadAlias);
+    }
+    if target.is_empty() || target.contains('\n') || target.contains('\r') {
+        return Err(AddShortcutError::EmptyTarget);
+    }
+    if kind == ShortcutKind::Url && !is_http(target) {
+        return Err(AddShortcutError::BadTarget);
+    }
+    let shortcuts = parse_document(document).map_err(|_| AddShortcutError::Save)?;
+    if shortcut_taken(&shortcuts, kind, alias) {
+        return Err(AddShortcutError::Duplicate);
+    }
+    let newline = if document.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = document.lines().map(str::to_string).collect();
+    let mut edits = Vec::new();
+    if let Some(group) = kind.group() {
+        let at = insertion_line(&lines, &["shortcuts", group]).ok_or(AddShortcutError::Save)?;
+        edits.push((at, shortcut_block(kind, alias, target)));
+    }
+    let at =
+        insertion_line(&lines, &["shortcut_index", "aliases"]).ok_or(AddShortcutError::Save)?;
+    edits.push((at, alias_block(kind, alias, target)));
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    for (at, block) in edits {
+        splice_lines(&mut lines, at, &block);
+    }
+    let mut out = lines.join(newline);
+    if !out.ends_with(newline) {
+        out.push_str(newline);
+    }
+    Ok(out)
+}
+
+fn alias_chars_ok(alias: &str) -> bool {
+    alias
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
+}
+
+fn shortcut_taken(shortcuts: &Shortcuts, kind: ShortcutKind, alias: &str) -> bool {
+    let key = format!("{}{alias}", kind.prefix());
+    if shortcuts
+        .aliases
+        .iter()
+        .any(|entry| same(shortcuts, &entry.key, &key))
+    {
+        return true;
+    }
+    match kind {
+        ShortcutKind::File => shortcuts
+            .files
+            .iter()
+            .any(|item| same(shortcuts, &item.alias, alias)),
+        ShortcutKind::Folder => shortcuts
+            .folders
+            .iter()
+            .any(|item| same(shortcuts, &item.alias, alias)),
+        ShortcutKind::App => shortcuts
+            .apps
+            .iter()
+            .any(|item| same(shortcuts, &item.alias, alias)),
+        ShortcutKind::Url | ShortcutKind::Text => false,
+    }
+}
+
+impl ShortcutKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::File => "f:",
+            Self::Folder => "d:",
+            Self::App => "a:",
+            Self::Url => "u:",
+            Self::Text => "t:",
+        }
+    }
+
+    fn group(self) -> Option<&'static str> {
+        match self {
+            Self::File => Some("files"),
+            Self::Folder => Some("folders"),
+            Self::App => Some("apps"),
+            Self::Url | Self::Text => None,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::File => "文件快捷索引",
+            Self::Folder => "目录快捷索引",
+            Self::App => "应用快捷索引",
+            Self::Url => "URL 快捷索引",
+            Self::Text => "文本快捷索引",
+        }
+    }
+}
+
+fn yaml_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn shortcut_block(kind: ShortcutKind, alias: &str, target: &str) -> String {
+    let alias = yaml_quote(alias);
+    let target = yaml_quote(target);
+    match kind {
+        ShortcutKind::App => format!(
+            "    - alias: {alias}\n      path: {target}\n      args: []\n      cwd: ''\n      env: {{}}\n      open: default\n"
+        ),
+        ShortcutKind::File | ShortcutKind::Folder => {
+            format!("    - alias: {alias}\n      path: {target}\n      open: default\n")
+        }
+        ShortcutKind::Url | ShortcutKind::Text => String::new(),
+    }
+}
+
+fn alias_block(kind: ShortcutKind, alias: &str, target: &str) -> String {
+    let key = yaml_quote(&format!("{}{alias}", kind.prefix()));
+    let target = yaml_quote(&format!("{}{target}", kind.prefix()));
+    let description = yaml_quote(kind.description());
+    format!("    - key: {key}\n      target: {target}\n      description: {description}\n")
+}
+
+fn insertion_line(lines: &[String], path: &[&str]) -> Option<usize> {
+    let key_at = locate_key(lines, path)?;
+    let key_indent = leading_spaces(&lines[key_at]);
+    for (index, line) in lines.iter().enumerate().skip(key_at + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if leading_spaces(line) <= key_indent {
+            return Some(index);
+        }
+    }
+    Some(lines.len())
+}
+
+fn locate_key(lines: &[String], path: &[&str]) -> Option<usize> {
+    let mut from = 0;
+    let mut parent_indent = None;
+    let mut found = 0;
+    for key in path {
+        let wanted = format!("{key}:");
+        let mut next = None;
+        for (index, line) in lines.iter().enumerate().skip(from) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = leading_spaces(line);
+            if let Some(limit) = parent_indent
+                && indent <= limit
+            {
+                break;
+            }
+            if parent_indent.is_none() && indent != 0 {
+                continue;
+            }
+            if trimmed == wanted {
+                next = Some((index, indent));
+                break;
+            }
+        }
+        let (index, indent) = next?;
+        from = index + 1;
+        parent_indent = Some(indent);
+        found = index;
+    }
+    Some(found)
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.chars().take_while(|ch| *ch == ' ').count()
+}
+
+fn splice_lines(lines: &mut Vec<String>, at: usize, block: &str) {
+    let extra: Vec<String> = block.lines().map(str::to_string).collect();
+    for (offset, line) in extra.into_iter().enumerate() {
+        lines.insert(at + offset, line);
+    }
 }
 
 pub fn parse_document(text: &str) -> Result<Shortcuts, String> {
@@ -286,11 +729,39 @@ pub fn query(shortcuts: &Shortcuts, raw: &str) -> (Vec<Candidate>, Option<String
     }
 }
 
+pub fn slash_commands() -> &'static [&'static str] {
+    &["panel", "setting"]
+}
+
+pub fn exact_slash_command(shortcuts: &Shortcuts, raw: &str) -> Option<&'static str> {
+    let body = raw.trim().strip_prefix('/')?;
+    slash_commands()
+        .iter()
+        .copied()
+        .find(|name| same(shortcuts, name, body))
+}
+
+pub fn path_suffix(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars {
+        return path.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let keep = max_chars - 1;
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("…{tail}")
+}
+
 pub fn completion_suffix(
     shortcuts: &Shortcuts,
     history: &[crate::journal::OpenHit],
     raw: &str,
 ) -> Option<String> {
+    if raw.trim().starts_with('/') {
+        return slash_suffix(shortcuts, raw);
+    }
     let parsed = parse(shortcuts, raw);
     let QueryKind::Domain(kind) = &parsed.kind else {
         return None;
@@ -357,11 +828,16 @@ pub fn completion_suffix(
         _ => "",
     };
     for hit in history {
-        if hit.kind == history_kind {
-            push(
-                &hit.name,
-                1_000 + i32::try_from(hit.count).unwrap_or(i32::MAX) * 10,
-            );
+        if hit.kind != history_kind {
+            continue;
+        }
+        // The open log stores the file name. That name is not a shortcut, so it
+        // only raises the alias whose path ends with it.
+        let score = 1_000 + i32::try_from(hit.count).unwrap_or(i32::MAX) * 10;
+        for slot in &mut names {
+            if history_matches(shortcuts, kind, &slot.0, &hit.name) {
+                slot.1 = slot.1.max(score);
+            }
         }
     }
     names.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
@@ -371,6 +847,79 @@ pub fn completion_suffix(
             continue;
         }
         let rest = remainder(name, &parsed.body);
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(rest);
+    }
+    None
+}
+
+fn history_matches(shortcuts: &Shortcuts, kind: &str, candidate: &str, hit_name: &str) -> bool {
+    if same(shortcuts, candidate, hit_name) {
+        return true;
+    }
+    match kind {
+        "file" | "folder" | "app" => configured_leaf(shortcuts, kind, candidate)
+            .is_some_and(|leaf| same(shortcuts, &leaf, hit_name)),
+        _ => false,
+    }
+}
+
+fn configured_leaf(shortcuts: &Shortcuts, kind: &str, name: &str) -> Option<String> {
+    let path = match kind {
+        "file" => path_of(&shortcuts.files, shortcuts, name),
+        "folder" => path_of(&shortcuts.folders, shortcuts, name),
+        "app" => shortcuts
+            .apps
+            .iter()
+            .find(|item| same(shortcuts, &item.alias, name))
+            .map(|item| item.path.clone()),
+        _ => None,
+    };
+    let path = path.or_else(|| index_target_body(shortcuts, kind, name))?;
+    let leaf = Path::new(&path).file_name()?.to_string_lossy().into_owned();
+    if leaf.is_empty() { None } else { Some(leaf) }
+}
+
+fn path_of(items: &[PathShortcut], shortcuts: &Shortcuts, name: &str) -> Option<String> {
+    items
+        .iter()
+        .find(|item| same(shortcuts, &item.alias, name))
+        .map(|item| item.path.clone())
+}
+
+fn index_target_body(shortcuts: &Shortcuts, kind: &str, name: &str) -> Option<String> {
+    let prefix = match kind {
+        "file" => "f:",
+        "folder" => "d:",
+        "app" => "a:",
+        _ => return None,
+    };
+    let key = format!("{prefix}{name}");
+    let entry = shortcuts
+        .aliases
+        .iter()
+        .find(|item| same(shortcuts, &item.key, &key))?;
+    let body = strip_prefix_loose(&entry.target, prefix, shortcuts.settings.case_sensitive)?;
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+fn slash_suffix(shortcuts: &Shortcuts, raw: &str) -> Option<String> {
+    let body = raw.trim().strip_prefix('/')?;
+    if body.chars().count() < 1 || body.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let case_sensitive = shortcuts.settings.case_sensitive;
+    for name in slash_commands() {
+        if !starts_with_loose(name, body, case_sensitive) {
+            continue;
+        }
+        let rest = remainder(name, body);
         if rest.is_empty() {
             return None;
         }
@@ -653,11 +1202,13 @@ fn url_host(url: &str) -> String {
         .collect()
 }
 
+pub const MISSING_PATH: &str = "路径不存在";
+
 fn require_path(path: &Path) -> Result<(), String> {
     if path.exists() {
         Ok(())
     } else {
-        Err(format!("路径不存在：{}", path.display()))
+        Err(MISSING_PATH.to_string())
     }
 }
 
@@ -878,6 +1429,7 @@ impl Shortcuts {
 
     fn from_raw(raw: RawFile) -> Self {
         let settings = raw.settings;
+        let backend_exe = settings.backend.exe.trim().to_string();
         let mut domains = builtin_domains();
         for (prefix, domain) in raw.domains {
             domains.insert(prefix, domain);
@@ -953,6 +1505,7 @@ impl Shortcuts {
                     description: item.description,
                 })
                 .collect(),
+            backend_exe,
         }
     }
 }
@@ -1018,6 +1571,8 @@ struct RawSettings {
     action: RawActionSettings,
     #[serde(default)]
     resolve_order: Vec<String>,
+    #[serde(default)]
+    backend: RawBackend,
 }
 
 impl Default for RawSettings {
@@ -1027,8 +1582,15 @@ impl Default for RawSettings {
             case_sensitive: false,
             action: RawActionSettings::default(),
             resolve_order: Vec::new(),
+            backend: RawBackend::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawBackend {
+    #[serde(default)]
+    exe: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1281,7 +1843,7 @@ mod tests {
         let missing = dir.join("missing.txt");
         let shortcuts = sample(&missing);
         let err = execute(&shortcuts, "f:code", &opener).unwrap_err();
-        assert!(err.contains("路径不存在"), "{err}");
+        assert_eq!(err, "路径不存在");
         assert_eq!(
             opener
                 .files
@@ -1291,6 +1853,13 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_names_the_backend_exe() {
+        let shortcuts =
+            parse_document(include_str!("../data/setting/config.yaml")).expect("config");
+        assert_eq!(shortcuts.backend_exe, "cb-backend.exe");
     }
 
     #[test]
@@ -1388,6 +1957,21 @@ mod tests {
         );
         let missing = execute(&shortcuts, "m:open_file", &opener).unwrap_err();
         assert!(missing.contains("需要文件路径"), "{missing}");
+        let gone = dir.join("gone.txt");
+        let missing = execute(
+            &shortcuts,
+            &format!("m:open_file \"{}\"", gone.display()),
+            &opener,
+        )
+        .unwrap_err();
+        assert_eq!(missing, "路径不存在");
+        let missing = execute(
+            &shortcuts,
+            &format!("m:open_folder \"{}\"", dir.join("no-such").display()),
+            &opener,
+        )
+        .unwrap_err();
+        assert_eq!(missing, "路径不存在");
         let bad_url = execute(&shortcuts, "m:url ftp://example.com", &opener).unwrap_err();
         assert!(bad_url.contains("http"), "{bad_url}");
         assert!(is_run_action(&shortcuts, "m:copy hi"));
@@ -1479,5 +2063,254 @@ mod tests {
         assert_eq!(completion_suffix(&shortcuts, &[], "m:"), None);
         assert_eq!(completion_suffix(&shortcuts, &history, "d:z"), None);
         assert_eq!(completion_suffix(&shortcuts, &[], "记事本"), None);
+    }
+
+    #[test]
+    fn completion_suggests_the_alias_not_the_exe_name() {
+        let shortcuts = parse_document(
+            "shortcuts:\n  apps:\n    - alias: localsend\n      path: 'C:\\software\\LocalSend\\localsend_app.exe'\n    - alias: code\n      path: 'C:\\software\\VSCode\\Code.exe'\nshortcut_index:\n  aliases:\n    - key: 'a:localsend'\n      target: 'a:C:\\software\\LocalSend\\localsend_app.exe'\n    - key: 'a:code'\n      target: 'a:C:\\software\\VSCode\\Code.exe'\n",
+        )
+        .expect("yaml");
+        let history = [crate::journal::OpenHit {
+            kind: "应用".to_string(),
+            name: "localsend_app.exe".to_string(),
+            count: 5,
+        }];
+        assert_eq!(
+            completion_suffix(&shortcuts, &history, "a:l").as_deref(),
+            Some("ocalsend")
+        );
+        assert_eq!(completion_suffix(&shortcuts, &history, "a:localsend"), None);
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "a:l").as_deref(),
+            Some("ocalsend")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &history, "a:c").as_deref(),
+            Some("ode")
+        );
+    }
+
+    #[test]
+    fn slash_commands_complete_after_one_character() {
+        let shortcuts =
+            parse_document(include_str!("../data/setting/config.yaml")).expect("config");
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "/p").as_deref(),
+            Some("anel")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "/s").as_deref(),
+            Some("etting")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "/se").as_deref(),
+            Some("tting")
+        );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "/S").as_deref(),
+            Some("etting")
+        );
+        assert_eq!(completion_suffix(&shortcuts, &[], "/"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "/panel"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "/setting"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "/z"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "/p anel"), None);
+        assert_eq!(exact_slash_command(&shortcuts, " /panel "), Some("panel"));
+        assert_eq!(exact_slash_command(&shortcuts, "/setting"), Some("setting"));
+        assert_eq!(exact_slash_command(&shortcuts, "/PANEL"), Some("panel"));
+        assert_eq!(exact_slash_command(&shortcuts, "/p"), None);
+        assert_eq!(exact_slash_command(&shortcuts, "panel"), None);
+    }
+
+    #[test]
+    fn append_shortcut_keeps_comments_and_rejects_duplicates() {
+        let source = include_str!("../data/setting/config.yaml");
+        let before = parse_document(source).expect("config");
+        let file = append_shortcut(source, ShortcutKind::File, "notes", r"C:\temp\notes.txt")
+            .expect("file");
+        assert!(file.contains("# Command Block"));
+        assert!(file.contains("mihomo-readme"));
+        assert!(file.contains("key: 'f:notes'"));
+        assert!(file.contains(r"target: 'f:C:\temp\notes.txt'"));
+        let parsed = parse_document(&file).expect("parsed file");
+        assert_eq!(parsed.files.len(), before.files.len() + 1);
+        assert_eq!(parsed.aliases.len(), before.aliases.len() + 1);
+        assert!(
+            parsed
+                .files
+                .iter()
+                .any(|item| item.alias == "notes" && item.path == r"C:\temp\notes.txt")
+        );
+        let (_candidates, hint) = query(&parsed, "f:notes");
+        assert!(hint.is_none(), "{hint:?}");
+
+        let quoted =
+            append_shortcut(source, ShortcutKind::File, "its", r"C:\it's\note.txt").expect("quote");
+        let quoted = parse_document(&quoted).expect("parsed quote");
+        assert!(
+            quoted
+                .files
+                .iter()
+                .any(|item| item.path == r"C:\it's\note.txt")
+        );
+
+        let url = append_shortcut(
+            source,
+            ShortcutKind::Url,
+            "docs",
+            "https://example.com/docs",
+        )
+        .expect("url");
+        assert!(!url.contains("urls:"));
+        let url = parse_document(&url).expect("parsed url");
+        assert_eq!(url.files.len(), before.files.len());
+        assert_eq!(url.folders.len(), before.folders.len());
+        assert_eq!(url.apps.len(), before.apps.len());
+        assert!(
+            url.aliases.iter().any(|item| {
+                item.key == "u:docs" && item.target == "u:https://example.com/docs"
+            })
+        );
+        let (_candidates, hint) = query(&url, "u:docs");
+        assert!(hint.is_none(), "{hint:?}");
+
+        let text = append_shortcut(source, ShortcutKind::Text, "note", "你好").expect("text");
+        let text = parse_document(&text).expect("parsed text");
+        assert!(
+            text.aliases
+                .iter()
+                .any(|item| item.key == "t:note" && item.target == "t:你好")
+        );
+        let (_candidates, hint) = query(&text, "t:note");
+        assert!(hint.is_none(), "{hint:?}");
+
+        let app = append_shortcut(source, ShortcutKind::App, "edit", r"C:\software\Edit.exe")
+            .expect("app");
+        let app = parse_document(&app).expect("parsed app");
+        assert_eq!(app.apps.len(), before.apps.len() + 1);
+        assert!(app.apps.iter().any(|item| item.alias == "edit"));
+
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::File, "readme", r"C:\nope.txt"),
+            Err(AddShortcutError::Duplicate)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::File, "README", r"C:\nope.txt"),
+            Err(AddShortcutError::Duplicate)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::Folder, "mihomo", r"C:\nope"),
+            Err(AddShortcutError::Duplicate)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::Url, "github", "https://example.com"),
+            Err(AddShortcutError::Duplicate)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::File, "", r"C:\nope.txt"),
+            Err(AddShortcutError::EmptyAlias)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::File, "a b", r"C:\nope.txt"),
+            Err(AddShortcutError::BadAlias)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::File, "a:b", r"C:\nope.txt"),
+            Err(AddShortcutError::BadAlias)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::File, "ok", ""),
+            Err(AddShortcutError::EmptyTarget)
+        );
+        assert_eq!(
+            append_shortcut(source, ShortcutKind::Url, "site", "ftp://example.com"),
+            Err(AddShortcutError::BadTarget)
+        );
+        assert_eq!(
+            append_shortcut("version: 1\n", ShortcutKind::File, "a", r"C:\a"),
+            Err(AddShortcutError::Save)
+        );
+        let long = "x".repeat(50);
+        let shown = path_suffix(&long, 42);
+        assert!(shown.starts_with('…'));
+        assert_eq!(shown.chars().count(), 42);
+        assert!(shown.ends_with('x'));
+        assert_eq!(
+            path_suffix(r"C:\AppStore\Mihomo\README.txt", 42),
+            r"C:\AppStore\Mihomo\README.txt"
+        );
+        assert_eq!(path_suffix("short", 42), "short");
+        assert_eq!(path_suffix("abcdef", 0), "");
+    }
+
+    #[test]
+    fn index_cache_is_served_before_the_live_file_is_aligned() {
+        let old = FileStamp {
+            secs: 1,
+            nanos: 0,
+            len: 1,
+        };
+        let new = FileStamp {
+            secs: 2,
+            nanos: 0,
+            len: 2,
+        };
+        let old_yaml = "settings:\n  backend:\n    exe: old.exe\n";
+        let new_yaml = "settings:\n  backend:\n    exe: new.exe\n";
+        let cache = encode_index_cache(old, old_yaml);
+        let opened = resolve_index(Some(new), Some(new_yaml), Some(&cache), IndexPhase::Open);
+        assert_eq!(opened.status, "cache");
+        assert_eq!(opened.shortcuts.backend_exe, "old.exe");
+        assert_eq!(opened.stamp, Some(old));
+        assert!(opened.write.is_none());
+        assert!(!opened.warn);
+
+        let aligned = resolve_index(Some(new), Some(new_yaml), Some(&cache), IndexPhase::Align);
+        assert_eq!(aligned.status, "ready");
+        assert_eq!(aligned.shortcuts.backend_exe, "new.exe");
+        assert_eq!(aligned.stamp, Some(new));
+        let written = aligned.write.expect("cache");
+        let (stamp, body) = decode_index_cache(&written).expect("header");
+        assert_eq!(stamp, new);
+        assert_eq!(body, new_yaml);
+        assert!(decode_index_cache("cb-index 1 1 1 1 extra\n").is_none());
+        assert!(decode_index_cache("not-a-cache").is_none());
+    }
+
+    #[test]
+    fn missing_config_keeps_a_readable_cache() {
+        let stamp = FileStamp {
+            secs: 3,
+            nanos: 4,
+            len: 5,
+        };
+        let yaml = "settings:\n  backend:\n    exe: kept.exe\n";
+        let cache = encode_index_cache(stamp, yaml);
+        let opened = resolve_index(None, None, Some(&cache), IndexPhase::Open);
+        assert_eq!(opened.status, "cache");
+        assert_eq!(opened.shortcuts.backend_exe, "kept.exe");
+        assert!(opened.warn);
+        assert!(opened.stamp.is_none());
+
+        let broken = resolve_index(
+            Some(FileStamp {
+                secs: 9,
+                nanos: 0,
+                len: 9,
+            }),
+            Some(":"),
+            Some(&cache),
+            IndexPhase::Align,
+        );
+        assert_eq!(broken.status, "cache");
+        assert_eq!(broken.shortcuts.backend_exe, "kept.exe");
+        assert!(broken.warn);
+        assert!(broken.write.is_none());
+
+        let empty = resolve_index(None, None, None, IndexPhase::Align);
+        assert_eq!(empty.status, "empty");
+        assert!(empty.warn);
+        assert!(empty.shortcuts.backend_exe.is_empty());
     }
 }

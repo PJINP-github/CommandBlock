@@ -10,7 +10,7 @@ pub fn temp_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("command-block"))
 }
 
-fn root() -> Option<PathBuf> {
+pub(crate) fn root() -> Option<PathBuf> {
     let mut seeds = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         seeds.push(cwd);

@@ -22,7 +22,7 @@ impl Action for OpenFolder {
     fn execute(&self, ctx: &ActionContext<'_>, args: &[String]) -> Result<String, String> {
         let path = PathBuf::from(one_arg(args, "需要文件夹路径")?);
         if !path.exists() {
-            return Err(format!("路径不存在：{}", path.display()));
+            return Err(crate::engine::MISSING_PATH.to_string());
         }
         ctx.opener.open_folder(&path)?;
         crate::journal::record_open("文件夹", &leaf(&path));

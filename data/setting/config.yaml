@@ -22,6 +22,8 @@ settings:
     - shortcut
     - direct_path
     - action
+  backend:
+    exe: cb-backend.exe
 
 domains:
   'f:':
@@ -69,6 +71,12 @@ shortcuts:
       open: default
       description: 'VS Code'
 
+    - alias: 'localsend'
+      path: 'C:\software\LocalSend\localsend_app.exe'
+      args: []
+      cwd: ''
+      env: {}
+      open: default
 # 动作在 src/actions 里登记。这个列表不注册 Rust 动作。
 actions:
   definitions: []
@@ -94,6 +102,9 @@ shortcut_index:
       target: 't:hello'
       description: '文本示例'
 
+    - key: 'a:localsend'
+      target: 'a:C:\software\LocalSend\localsend_app.exe'
+      description: '应用快捷索引'
 reserved_modes:
   - prefix: 'p:'
     kind: preset

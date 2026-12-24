@@ -25,11 +25,12 @@ type CachedSearch = (Vec<Candidate>, Option<String>);
 pub struct AppState {
     pub started: Instant,
     pub config: Config,
-    pub index_status: String,
+    pub index_status: Mutex<String>,
     pub actions: Vec<String>,
     cache: Mutex<HashMap<String, CachedSearch>>,
     pub query_delay: Duration,
-    pub shortcuts: Shortcuts,
+    shortcuts: Mutex<Shortcuts>,
+    shortcut_stamp: Mutex<Option<engine::FileStamp>>,
 }
 
 impl AppState {
@@ -39,12 +40,12 @@ impl AppState {
 
     pub fn build(workers: usize, query_delay: Duration) -> Arc<Self> {
         let workers = workers.clamp(1, 64);
-        let shortcuts = engine::load_shortcuts();
+        let loaded = engine::open_index();
         tracing::info!(
             role = "backend",
             threads = workers,
-            index = "empty",
-            aliases = shortcuts.alias_count(),
+            index = loaded.status,
+            aliases = loaded.shortcuts.alias_count(),
             "warm"
         );
         crate::journal::note("backend", &format!("线程 {workers}"));
@@ -54,12 +55,43 @@ impl AppState {
                 workers,
                 query_timeout: QUERY_TIMEOUT,
             },
-            index_status: "empty".to_string(),
+            index_status: Mutex::new(loaded.status.to_string()),
             actions: crate::actions::ids(),
             cache: Mutex::new(HashMap::new()),
             query_delay,
-            shortcuts,
+            shortcuts: Mutex::new(loaded.shortcuts),
+            shortcut_stamp: Mutex::new(loaded.stamp),
         })
+    }
+
+    pub fn shortcuts(&self) -> Shortcuts {
+        let stamp = engine::config_stamp();
+        let changed = {
+            let seen = self
+                .shortcut_stamp
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            *seen != stamp
+        };
+        if changed {
+            self.install_index(engine::align_index());
+        }
+        self.shortcuts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn install_index(&self, loaded: engine::LoadedIndex) {
+        *self
+            .shortcut_stamp
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = loaded.stamp;
+        *self.shortcuts.lock().unwrap_or_else(|err| err.into_inner()) = loaded.shortcuts;
+        *self
+            .index_status
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = loaded.status.to_string();
     }
 
     pub fn health(&self, id: u64) -> ServerMessage {
@@ -67,7 +99,11 @@ impl AppState {
             id,
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            index_status: self.index_status.clone(),
+            index_status: self
+                .index_status
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone(),
             threads: u32::try_from(self.config.workers).unwrap_or(u32::MAX),
         }
     }
@@ -173,10 +209,15 @@ pub fn install_signal_handler() {
 }
 
 pub fn write_state(path: &Path, state: &AppState) -> Result<(), IpcError> {
+    let index_status = state
+        .index_status
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
     let body = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_ms": u64::try_from(state.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "index_status": state.index_status,
+        "index_status": index_status,
         "threads": state.config.workers,
         "actions": state.actions.len(),
     });
@@ -358,12 +399,41 @@ mod tests {
         ));
         write_state(&path, &state).expect("write");
         let text = std::fs::read_to_string(&path).expect("read");
+        let status = state
+            .index_status
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
-        assert!(text.contains("empty"), "{text}");
+        assert!(
+            matches!(status.as_str(), "cache" | "ready" | "empty"),
+            "{status}"
+        );
+        assert!(text.contains(&status), "{text}");
         assert!(text.contains("\"threads\":2"), "{text}");
         assert!(text.contains("\"actions\":5"), "{text}");
         let _ = std::fs::remove_file(path);
         assert_eq!(state.config.workers, 2);
+    }
+
+    #[test]
+    fn search_cache_survives_an_index_align() {
+        let state = AppState::build(1, Duration::ZERO);
+        let hit = (
+            vec![crate::ipc::Candidate {
+                id: "1".to_string(),
+                title: "记事本".to_string(),
+                subtitle: None,
+                domain: crate::ipc::DomainKind::File,
+                action_hint: None,
+                score: 1.0,
+            }],
+            Some("hit".to_string()),
+        );
+        let first = state.search_cached("记事", |_| hit.clone());
+        state.install_index(engine::align_index());
+        let second = state.search_cached("记事", |_| panic!("search cache was cleared"));
+        assert_eq!(second, first);
     }
 
     #[test]

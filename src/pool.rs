@@ -3,12 +3,24 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
 use interprocess::local_socket::Stream;
 
 use crate::ipc::{self, ClientMessage, IpcError, SOCKET_NAME, ServerMessage};
 use crate::journal;
 
-pub const POOL_SIZE: usize = 2;
+/// Backends the frontend starts with. The panel can open or close more.
+pub const POOL_SIZE: usize = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendRow {
+    pub pid: u32,
+    pub memory_hundredths: Option<u32>,
+    pub handled: u64,
+    pub responding: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ExeStamp {
@@ -20,12 +32,13 @@ struct Slot {
     socket: String,
     child: Child,
     stream: Option<Stream>,
+    source: PathBuf,
     stamp: ExeStamp,
-    copy: PathBuf,
-    registry: PathBuf,
     draining: bool,
     busy: bool,
     alive: bool,
+    handled: u64,
+    responding: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -33,16 +46,20 @@ pub struct PoolStatus {
     pub ready: usize,
     pub version: String,
     pub threads: u32,
+    pub rows: Vec<BackendRow>,
 }
 
 pub struct Pool {
     source: PathBuf,
     seen: ExeStamp,
+    follow_yaml: bool,
     cursor: usize,
     slots: Vec<Slot>,
     version: String,
     threads: u32,
     probes: u8,
+    desired: usize,
+    job: ProcessGroup,
 }
 
 struct WorkerView {
@@ -61,28 +78,64 @@ enum Step {
 impl Pool {
     pub fn start() -> Result<Self, IpcError> {
         reap_orphans();
-        Self::start_with(backend_source()?)
+        Self::open(configured_source()?, true)
     }
 
     pub fn start_with(source: PathBuf) -> Result<Self, IpcError> {
+        Self::open(source, false)
+    }
+
+    fn open(source: PathBuf, follow_yaml: bool) -> Result<Self, IpcError> {
         let seen = read_stamp(&source)?;
         let mut pool = Self {
             source,
             seen,
+            follow_yaml,
             cursor: 0,
             slots: Vec::new(),
             version: String::new(),
             threads: 0,
             probes: 0,
+            desired: POOL_SIZE,
+            job: ProcessGroup::new(),
         };
         pool.reconcile();
+        let started = pool.slots.len();
         if pool.is_usable() {
-            tracing::info!(role = "frontend", backends = POOL_SIZE, "pool");
-            journal::note("frontend", &format!("池 {POOL_SIZE}"));
+            tracing::info!(role = "frontend", backends = started, "pool");
+            journal::note("frontend", &format!("池 {started}"));
             Ok(pool)
         } else {
             Err(IpcError::Disconnected)
         }
+    }
+
+    pub fn wants_workers(&self) -> bool {
+        self.desired > 0
+    }
+
+    pub fn add_backend(&mut self) {
+        self.desired = self.desired.saturating_add(1);
+        journal::note("frontend", "新增后端");
+        self.reconcile();
+    }
+
+    pub fn stop_backend(&mut self, pid: u32) {
+        let Some(index) = self.slots.iter().position(|slot| slot.child.id() == pid) else {
+            return;
+        };
+        journal::note("frontend", &format!("退出后端 {pid}"));
+        self.stop_slot(index);
+        self.desired = self.desired.saturating_sub(1);
+    }
+
+    pub fn restart_backend(&mut self, pid: u32) {
+        let Some(index) = self.slots.iter().position(|slot| slot.child.id() == pid) else {
+            return;
+        };
+        journal::note("frontend", &format!("重启后端 {pid}"));
+        self.stop_slot(index);
+        self.reconcile();
     }
 
     pub fn maintain(&mut self) {
@@ -96,15 +149,24 @@ impl Pool {
     pub fn status(&mut self) -> PoolStatus {
         probe_version(self);
         let mut ready = 0;
+        let mut rows = Vec::new();
         for slot in &mut self.slots {
             if slot.refresh() {
                 ready += 1;
+                let pid = slot.child.id();
+                rows.push(BackendRow {
+                    pid,
+                    memory_hundredths: process_memory_hundredths(pid),
+                    handled: slot.handled,
+                    responding: slot.responding && slot.stream.is_some(),
+                });
             }
         }
         PoolStatus {
             ready,
             version: self.version.clone(),
             threads: self.threads,
+            rows,
         }
     }
 
@@ -139,11 +201,16 @@ impl Pool {
             }
             match result {
                 Ok(reply) => {
+                    if let Some(slot) = self.slots.get_mut(index) {
+                        slot.handled = slot.handled.saturating_add(1);
+                        slot.responding = true;
+                    }
                     self.reconcile();
                     return Ok(reply);
                 }
                 Err(err) => {
                     if let Some(slot) = self.slots.get_mut(index) {
+                        slot.responding = false;
                         slot.stream = None;
                     }
                     last = err;
@@ -155,21 +222,13 @@ impl Pool {
     }
 
     fn reconcile(&mut self) {
-        let Ok(latest) = read_stamp(&self.source) else {
+        if self.refresh_source().is_err() {
             return;
-        };
-        if latest != self.seen {
-            tracing::info!(role = "frontend", "backend exe changed");
-            journal::note("frontend", "后端更新");
-            self.seen = latest;
-            self.version.clear();
-            self.threads = 0;
-            self.probes = 0;
         }
-        for _ in 0..(POOL_SIZE + 2) {
+        for _ in 0..(self.desired.saturating_add(2)) {
             self.drop_dead();
             let views = self.views();
-            let steps = plan(&views, POOL_SIZE);
+            let steps = plan(&views, self.desired);
             if steps.is_empty() {
                 return;
             }
@@ -200,7 +259,7 @@ impl Pool {
             for step in &steps {
                 if matches!(step, Step::Spawn) {
                     changed = true;
-                    if self.spawn_one(latest).is_err() {
+                    if self.spawn_one().is_err() {
                         return;
                     }
                 }
@@ -211,12 +270,32 @@ impl Pool {
         }
     }
 
+    fn refresh_source(&mut self) -> Result<(), IpcError> {
+        let source = if self.follow_yaml {
+            configured_source()?
+        } else {
+            self.source.clone()
+        };
+        let stamp = read_stamp(&source)?;
+        if !same_backend(&self.source, self.seen, &source, stamp) {
+            tracing::info!(role = "frontend", "backend exe changed");
+            journal::note("frontend", "后端更新");
+            self.source = source;
+            self.seen = stamp;
+            self.version.clear();
+            self.threads = 0;
+            self.probes = 0;
+        }
+        Ok(())
+    }
+
     fn views(&mut self) -> Vec<WorkerView> {
-        let latest = self.seen;
+        let source = self.source.clone();
+        let seen = self.seen;
         self.slots
             .iter_mut()
             .map(|slot| WorkerView {
-                current: slot.stamp == latest,
+                current: same_backend(&slot.source, slot.stamp, &source, seen),
                 draining: slot.draining,
                 busy: slot.busy,
                 alive: slot.refresh(),
@@ -268,49 +347,34 @@ impl Pool {
         ipc::roundtrip(stream, message, timeout)
     }
 
-    fn spawn_one(&mut self, stamp: ExeStamp) -> Result<(), IpcError> {
+    fn spawn_one(&mut self) -> Result<(), IpcError> {
+        self.refresh_source()?;
+        let source = self.source.clone();
+        let stamp = self.seen;
         let seq = next_id();
         let socket = format!("{SOCKET_NAME}-{}-{seq}", std::process::id());
-        let copy = copy_backend(&self.source, seq)?;
-        let child = match spawn_process(&copy, &socket) {
-            Ok(child) => child,
-            Err(err) => {
-                let _ = std::fs::remove_file(&copy);
-                return Err(err);
-            }
-        };
-        let registry = write_registry(child.id(), &socket, &copy);
+        let mut child = spawn_process(&source, &socket)?;
+        self.job.attach(&child);
         match connect_backoff(&socket) {
             Ok(stream) => {
                 tracing::info!(role = "frontend", pid = child.id(), "backend ready");
-                journal::note("frontend", "后端就绪");
+                journal::note("frontend", &format!("后端就绪 {}", child.id()));
                 self.slots.push(Slot {
                     socket,
                     child,
                     stream: Some(stream),
+                    source,
                     stamp,
-                    copy,
-                    registry,
                     draining: false,
                     busy: false,
                     alive: true,
+                    handled: 0,
+                    responding: true,
                 });
                 Ok(())
             }
             Err(err) => {
-                let mut slot = Slot {
-                    socket,
-                    child,
-                    stream: None,
-                    stamp,
-                    copy,
-                    registry,
-                    draining: true,
-                    busy: false,
-                    alive: true,
-                };
-                finish_child(&mut slot.child);
-                forget_files(&slot);
+                finish_child(&mut child);
                 Err(err)
             }
         }
@@ -322,8 +386,7 @@ impl Pool {
             if self.slots[index].refresh() {
                 index += 1;
             } else {
-                let slot = self.slots.remove(index);
-                forget_files(&slot);
+                self.slots.remove(index);
             }
         }
     }
@@ -342,7 +405,6 @@ impl Pool {
             );
         }
         finish_child(&mut slot.child);
-        forget_files(&slot);
     }
 }
 
@@ -387,6 +449,56 @@ fn plan(workers: &[WorkerView], target: usize) -> Vec<Step> {
     steps
 }
 
+fn configured_source() -> Result<PathBuf, IpcError> {
+    let spec = crate::engine::backend_exe_spec();
+    if spec.is_empty() {
+        return backend_source();
+    }
+    resolve_from(Path::new(&spec), &search_bases())
+}
+
+fn search_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Ok(current) = std::env::current_exe()
+        && let Some(dir) = current.parent()
+    {
+        bases.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            bases.push(parent.to_path_buf());
+        }
+    }
+    if let Some(root) = crate::paths::root() {
+        bases.push(root);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.push(cwd);
+    }
+    bases
+}
+
+pub(crate) fn resolve_from(spec: &Path, bases: &[PathBuf]) -> Result<PathBuf, IpcError> {
+    if spec.as_os_str().is_empty() {
+        return Err(missing_backend());
+    }
+    if spec.is_absolute() {
+        if spec.is_file() {
+            return Ok(spec.to_path_buf());
+        }
+        return Err(missing_backend());
+    }
+    for base in bases {
+        let candidate = base.join(spec);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(missing_backend())
+}
+
+fn missing_backend() -> IpcError {
+    IpcError::Unavailable("找不到配置的后端程序")
+}
+
 fn backend_source() -> Result<PathBuf, IpcError> {
     let current = std::env::current_exe().map_err(IpcError::from)?;
     let name = if cfg!(windows) {
@@ -410,6 +522,112 @@ fn backend_source() -> Result<PathBuf, IpcError> {
     Err(IpcError::Io(std::io::Error::other(
         "找不到 cb-backend，先执行 cargo build --bin cb-backend",
     )))
+}
+
+pub fn format_mb(hundredths: u32) -> String {
+    format!("{}.{:02}", hundredths / 100, hundredths % 100)
+}
+
+pub fn frontend_memory_hundredths() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        }
+        // SAFETY: this pseudo-handle stays valid and must not be closed.
+        let handle = unsafe { GetCurrentProcess() };
+        working_set_hundredths(handle)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn process_memory_hundredths(pid: u32) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        // SAFETY: a null result means the pid is gone or cannot be queried.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let amount = working_set_hundredths(handle);
+        // SAFETY: `handle` came from OpenProcess and is not used after this close.
+        unsafe { CloseHandle(handle) };
+        amount
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn hundredths_from_bytes(bytes: usize) -> u32 {
+    let hundredths = (bytes as f64) / 1_048_576.0 * 100.0;
+    if !hundredths.is_finite() || hundredths <= 0.0 {
+        return 0;
+    }
+    let rounded = hundredths.round();
+    if rounded >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        rounded as u32
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+fn working_set_hundredths(handle: *mut std::ffi::c_void) -> Option<u32> {
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters = ProcessMemoryCounters {
+        cb: u32::try_from(std::mem::size_of::<ProcessMemoryCounters>()).unwrap_or(0),
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: `handle` is a process handle the caller still owns, and `counters` is a live local.
+    let ok = unsafe { GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
+    if ok == 0 {
+        None
+    } else {
+        Some(hundredths_from_bytes(counters.working_set_size))
+    }
 }
 
 fn read_stamp(path: &Path) -> Result<ExeStamp, IpcError> {
@@ -453,32 +671,135 @@ fn probe_version(pool: &mut Pool) {
     }
 }
 
-fn copy_backend(source: &Path, seq: u64) -> Result<PathBuf, IpcError> {
-    let dir = crate::paths::temp_dir().join("bin");
-    std::fs::create_dir_all(&dir).map_err(IpcError::from)?;
-    let dest = dir.join(format!(
-        "cb-backend-{}-{seq}{}",
-        std::process::id(),
-        if cfg!(windows) { ".exe" } else { "" }
-    ));
-    std::fs::copy(source, &dest).map_err(IpcError::from)?;
-    Ok(dest)
+fn same_backend(left: &Path, left_stamp: ExeStamp, right: &Path, right_stamp: ExeStamp) -> bool {
+    left == right && left_stamp == right_stamp
 }
 
 fn spawn_process(exe: &Path, socket: &str) -> Result<Child, IpcError> {
     let mut command = Command::new(exe);
     command.arg("--socket").arg(socket).stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0000_0200);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     command.spawn().map_err(IpcError::from)
+}
+
+struct ProcessGroup {
+    #[cfg(windows)]
+    handle: Option<OwnedHandle>,
+}
+
+impl ProcessGroup {
+    fn new() -> Self {
+        #[cfg(windows)]
+        let handle = create_job();
+        #[cfg(windows)]
+        if handle.is_none() {
+            tracing::warn!(role = "frontend", "job create failed");
+        }
+        Self {
+            #[cfg(windows)]
+            handle,
+        }
+    }
+
+    fn attach(&self, child: &Child) {
+        #[cfg(windows)]
+        {
+            let Some(handle) = &self.handle else {
+                return;
+            };
+            // SAFETY: both handles are live. The job stays open until this pool drops,
+            // and the child handle is the process CreateProcess returned.
+            let ok = unsafe {
+                AssignProcessToJobObject(
+                    handle.as_raw_handle().cast(),
+                    child.as_raw_handle().cast(),
+                )
+            };
+            if ok == 0 {
+                tracing::warn!(role = "frontend", "job assign failed");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_job() -> Option<OwnedHandle> {
+    use std::ffi::c_void;
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    // SAFETY: a null name creates an unnamed job. The handle is owned by the caller.
+    let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    if job.is_null() {
+        return None;
+    }
+    let mut info = JobLimits::default();
+    info.basic.limit_flags = 0x2000;
+    let length = u32::try_from(std::mem::size_of::<JobLimits>()).unwrap_or(0);
+    // SAFETY: `job` is the handle just created, and `info` is a live local of the expected class.
+    let ok = unsafe { SetInformationJobObject(job, 9, (&raw const info).cast(), length) };
+    if ok == 0 {
+        // SAFETY: `job` is still open and is not used after this close.
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    // SAFETY: `job` is a successful CreateJobObjectW handle and has not been closed.
+    Some(unsafe { OwnedHandle::from_raw_handle(job.cast()) })
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    basic: JobBasicLimits,
+    io: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobBasicLimits {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
 }
 
 fn connect_backoff(name: &str) -> Result<Stream, IpcError> {
@@ -497,20 +818,6 @@ fn connect_backoff(name: &str) -> Result<Stream, IpcError> {
 
 fn worker_dir() -> PathBuf {
     crate::paths::temp_dir().join("workers")
-}
-
-fn write_registry(pid: u32, socket: &str, copy: &Path) -> PathBuf {
-    let dir = worker_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(pid.to_string());
-    let body = format!("{}\n{socket}\n{}\n", std::process::id(), copy.display());
-    let _ = std::fs::write(&path, body);
-    path
-}
-
-fn forget_files(slot: &Slot) {
-    let _ = std::fs::remove_file(&slot.registry);
-    let _ = std::fs::remove_file(&slot.copy);
 }
 
 fn finish_child(child: &mut Child) {
@@ -676,10 +983,15 @@ mod tests {
 
     #[test]
     fn steady_pool_does_nothing() {
-        let steps = plan(
-            &[worker(true, false, false), worker(true, false, false)],
-            POOL_SIZE,
-        );
+        let steps = plan(&[worker(true, false, false)], POOL_SIZE);
+        assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn extra_current_workers_stay_until_a_panel_stop() {
+        let steps = plan(&[worker(true, false, false), worker(true, false, false)], 1);
+        assert!(steps.is_empty());
+        let steps = plan(&[worker(true, false, false)], 0);
         assert!(steps.is_empty());
     }
 
@@ -698,7 +1010,7 @@ mod tests {
                 worker(false, false, false),
                 worker(false, false, false),
             ],
-            POOL_SIZE,
+            2,
         );
         assert_eq!(spawn_count(&steps), 1);
         assert!(matches!(
@@ -709,10 +1021,7 @@ mod tests {
 
     #[test]
     fn idle_drained_worker_stops_and_busy_one_stays() {
-        let steps = plan(
-            &[worker(true, false, false), worker(false, true, false)],
-            POOL_SIZE,
-        );
+        let steps = plan(&[worker(true, false, false), worker(false, true, false)], 2);
         assert!(matches!(steps.as_slice(), [Step::Spawn, Step::Stop(1)]));
 
         let steps = plan(
@@ -721,7 +1030,7 @@ mod tests {
                 worker(true, false, false),
                 worker(false, true, true),
             ],
-            POOL_SIZE,
+            2,
         );
         assert!(steps.is_empty());
     }
@@ -792,13 +1101,10 @@ mod tests {
         pool.query(1, "", 0).expect("before");
         let before: Vec<u32> = pool.slots.iter().map(|slot| slot.child.id()).collect();
 
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&source)
-            .expect("open");
-        file.set_modified(SystemTime::now() + Duration::from_secs(2))
-            .expect("mtime");
-        drop(file);
+        let next = dir.join("cb-backend-next.exe");
+        std::fs::copy(&real, &next).expect("next");
+        pool.source = next;
+        pool.seen = read_stamp(&pool.source).expect("stamp");
 
         pool.query(2, "记事", 2).expect("after");
         let after: Vec<u32> = pool.slots.iter().map(|slot| slot.child.id()).collect();
@@ -806,5 +1112,68 @@ mod tests {
         assert!(before.iter().all(|pid| !after.contains(pid)));
         drop(pool);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn memory_text_keeps_two_decimals() {
+        assert_eq!(format_mb(0), "0.00");
+        assert_eq!(format_mb(5), "0.05");
+        assert_eq!(format_mb(1234), "12.34");
+        assert_eq!(hundredths_from_bytes(0), 0);
+        assert_eq!(hundredths_from_bytes(1_048_576), 100);
+        assert_eq!(hundredths_from_bytes(1_048_576 / 2), 50);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frontend_memory_is_a_positive_amount() {
+        let memory = frontend_memory_hundredths();
+        assert!(memory.is_some_and(|value| value > 0), "{memory:?}");
+    }
+
+    #[test]
+    fn relative_exe_resolves_from_the_first_base_that_has_it() {
+        let dir = std::env::temp_dir().join(format!("command-block-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("cb-backend.exe");
+        std::fs::write(&file, b"x").expect("file");
+        let missing = dir.join("missing");
+        let found =
+            resolve_from(Path::new("cb-backend.exe"), &[missing, dir.clone()]).expect("found");
+        assert_eq!(found, file);
+        let found = resolve_from(&file, &[]).expect("absolute");
+        assert_eq!(found, file);
+        let err = resolve_from(Path::new("missing-backend.exe"), std::slice::from_ref(&dir))
+            .expect_err("missing");
+        let text = err.to_string();
+        assert!(text.contains("找不到配置的后端程序"), "{text}");
+        assert!(!text.contains("missing-backend"), "{text}");
+        let absent = dir.join("nope.exe");
+        let err = resolve_from(&absent, std::slice::from_ref(&dir)).expect_err("absent");
+        assert!(err.to_string().contains("找不到配置的后端程序"));
+        assert!(!err.to_string().contains("nope"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_yaml_path_is_a_different_backend() {
+        let stamp = ExeStamp {
+            modified: SystemTime::UNIX_EPOCH,
+            len: 1,
+        };
+        let left = Path::new(r"C:\old\cb-backend.exe");
+        let right = Path::new(r"C:\new\cb-backend.exe");
+        assert!(same_backend(left, stamp, left, stamp));
+        assert!(!same_backend(left, stamp, right, stamp));
+        assert!(!same_backend(
+            left,
+            stamp,
+            left,
+            ExeStamp {
+                modified: SystemTime::UNIX_EPOCH,
+                len: 2,
+            }
+        ));
     }
 }

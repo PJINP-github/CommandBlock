@@ -124,10 +124,11 @@ fn perform_query(state: &AppState, id: u64, raw: &str, latest: &AtomicU64) -> Se
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (candidates, hint) = if engine::parse(&state.shortcuts, raw).is_plain() {
+    let shortcuts = state.shortcuts();
+    let (candidates, hint) = if engine::parse(&shortcuts, raw).is_plain() {
         state.search_cached(raw, search)
     } else {
-        engine::query(&state.shortcuts, raw)
+        engine::query(&shortcuts, raw)
     };
     if latest.load(Ordering::Acquire) != id {
         return ServerMessage::Error {
@@ -150,15 +151,16 @@ fn perform_query(state: &AppState, id: u64, raw: &str, latest: &AtomicU64) -> Se
 }
 
 fn perform_execute(state: &AppState, id: u64, raw: &str) -> ServerMessage {
-    let result = if engine::is_run_action(&state.shortcuts, raw) {
-        let shortcuts = state.shortcuts.clone();
+    let shortcuts = state.shortcuts();
+    let result = if engine::is_run_action(&shortcuts, raw) {
+        let shortcuts = shortcuts.clone();
         let raw = raw.to_string();
-        let timeout = state.shortcuts.action_timeout();
+        let timeout = shortcuts.action_timeout();
         crate::actions::wait_for(timeout, move || {
             engine::execute(&shortcuts, &raw, &SystemOpener)
         })
     } else {
-        engine::execute(&state.shortcuts, raw, &SystemOpener)
+        engine::execute(&shortcuts, raw, &SystemOpener)
     };
     match result {
         Ok(message) => {
@@ -174,8 +176,13 @@ fn perform_execute(state: &AppState, id: u64, raw: &str) -> ServerMessage {
             ServerMessage::Executed { id, message }
         }
         Err(message) => {
-            tracing::info!(role = "backend", "execute failed");
-            crate::journal::note("backend", "执行失败");
+            if message == crate::engine::MISSING_PATH {
+                tracing::warn!(role = "backend", "path missing");
+                crate::journal::note("backend", crate::engine::MISSING_PATH);
+            } else {
+                tracing::info!(role = "backend", "execute failed");
+                crate::journal::note("backend", "执行失败");
+            }
             ServerMessage::Error { id, message }
         }
     }
@@ -395,7 +402,10 @@ mod tests {
             } => {
                 assert_eq!(id, 5);
                 assert_eq!(version, env!("CARGO_PKG_VERSION"));
-                assert_eq!(index_status, "empty");
+                assert!(
+                    matches!(index_status.as_str(), "cache" | "ready" | "empty"),
+                    "{index_status}"
+                );
                 assert!(threads >= 1);
             }
             other => panic!("unexpected health reply: {other:?}"),

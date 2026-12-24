@@ -108,6 +108,7 @@ pub enum IpcError {
     FrameTooLarge(u32),
     Timeout,
     Disconnected,
+    Unavailable(&'static str),
 }
 
 impl std::fmt::Display for IpcError {
@@ -121,6 +122,7 @@ impl std::fmt::Display for IpcError {
             Self::FrameTooLarge(len) => write!(f, "消息长度 {len} 超过上限 {MAX_FRAME_BYTES}"),
             Self::Timeout => write!(f, "等待后端响应超时"),
             Self::Disconnected => write!(f, "后端连接已断开"),
+            Self::Unavailable(message) => f.write_str(message),
         }
     }
 }

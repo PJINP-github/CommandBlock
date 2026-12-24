@@ -1,6 +1,8 @@
 mod app;
 mod client;
+mod dialog;
 mod hotkey;
+mod setting;
 
 fn main() {
     command_block::init_logging();

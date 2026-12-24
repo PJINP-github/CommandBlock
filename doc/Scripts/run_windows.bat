@@ -1,7 +1,7 @@
 @echo off
-rem One frontend starts and balances two backends.
+rem The frontend is the parent. It reads settings.backend.exe each time it starts a child.
 rem   run_windows.bat       build and start the frontend
-rem   run_windows.bat roll  running frontend starts new backends and retires old ones when idle
+rem   run_windows.bat roll  rebuild cb-backend.exe. A running child locks that file.
 rem Chinese text in this file is GBK (code page 936).
 setlocal EnableExtensions
 cd /d "%~dp0..\.." || exit /b 1
@@ -48,15 +48,15 @@ if not exist "%BACKEND%" (
 )
 title Command Block
 echo.
-echo 启动一个前端。前端会拉起并保持 2 个后端，新查询在它们之间轮转。
-echo 本脚本不另外启动后端。
+echo 启动一个前端。前端是父进程，每次拉起后端前都读配置里的路径。
+echo 本脚本不单独启动后端。
 echo.
-echo 换代请另开一个终端，执行：
+echo 要换成别的后端，把 settings.backend.exe 指到新的 exe。
+echo 前端每次创建子进程都会先读这个路径。
+echo 也可以另开终端执行：
 echo   "%~f0" roll
-echo 前端会启动新后端，并把后续查询交给新后端。
-echo 旧后端不再接新查询。正在处理的查询返回后，前端才发送关闭，旧后端再退出。
-echo.
-echo 在本窗口按 Ctrl+C 结束前端。下次再运行本脚本时，会关掉上一轮留下的后端。
+echo 若那个 exe 正被子进程占用，编译会失败。
+echo 在本窗口按 Ctrl+C 结束前端，它的后端子进程会一起退出。
 echo.
 "%FRONTEND%"
 set "CODE=%ERRORLEVEL%"
@@ -79,7 +79,11 @@ if not exist "%BACKEND%" (
 for /f "delims=" %%T in ('powershell -NoProfile -Command "(Get-Item -LiteralPath $env:BACKEND).LastWriteTimeUtc.Ticks"') do set "BEFORE=%%T"
 echo 正在编译后端...
 cargo build --bin cb-backend
-if errorlevel 1 exit /b 1
+if errorlevel 1 (
+  echo 编译失败。若后端正在运行，是因为它占用了这个 exe。
+  echo 请把新程序放到别的路径，再改 settings.backend.exe。
+  exit /b 1
+)
 for /f "delims=" %%T in ('powershell -NoProfile -Command "(Get-Item -LiteralPath $env:BACKEND).LastWriteTimeUtc.Ticks"') do set "AFTER=%%T"
 if "%BEFORE%"=="%AFTER%" (
   powershell -NoProfile -Command "(Get-Item -LiteralPath $env:BACKEND).LastWriteTime = Get-Date"
@@ -88,9 +92,7 @@ if "%BEFORE%"=="%AFTER%" (
     exit /b 1
   )
 )
-echo 已通知前端换代。
-echo 若前端正在运行，它会拉起新后端，后续查询交给新后端。
-echo 旧后端空闲后退出，不会打断正在处理的查询。
+echo 若前端正在运行，空闲的旧后端会退出，新查询交给新子进程。
 echo 若前端没在运行，这次只更新了后端文件，不会单独启动进程。
 exit /b 0
 
@@ -100,7 +102,7 @@ exit /b 0
 
 :print_usage
 echo 用法：
-echo   %SCRIPT%          编译并启动一个前端。前端负责拉起两个后端并分配查询。
-echo   %SCRIPT% roll     让正在运行的前端换上新后端，旧后端空闲后再关闭。
+echo   %SCRIPT%          编译并启动一个前端。前端按配置路径拉起后端子进程。
+echo   %SCRIPT% roll     重新编译后端。正在占用该文件时会失败，请改配置路径。
 echo   %SCRIPT% help     显示本说明。
 exit /b 0

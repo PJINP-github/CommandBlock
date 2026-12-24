@@ -12,7 +12,7 @@ pub fn note(role: &str, text: &str) {
         return;
     };
     let role = sanitize(role).unwrap_or_else(|| "log".to_string());
-    append_file("journal.log", &format!("{role} {text}"), 4096, 24);
+    append_file("journal.log", &format!("{role} {text}"));
 }
 
 pub fn record_open(kind: &str, name: &str) {
@@ -22,7 +22,7 @@ pub fn record_open(kind: &str, name: &str) {
     let Some(name) = sanitize(name) else {
         return;
     };
-    append_file("opens.log", &format!("{kind} {name}"), 16384, 200);
+    append_file("opens.log", &format!("{kind} {name}"));
 }
 
 pub fn open_stats() -> (Vec<OpenHit>, Vec<OpenHit>) {
@@ -109,7 +109,7 @@ pub fn tail(limit: usize) -> Vec<String> {
     let mut lines: Vec<String> = text
         .lines()
         .filter(|line| !line.is_empty())
-        .map(|line| line.chars().take(48).collect())
+        .map(|line| line.chars().take(96).collect())
         .collect();
     if lines.len() > limit {
         lines.drain(..lines.len() - limit);
@@ -130,7 +130,19 @@ fn sanitize(text: &str) -> Option<String> {
     }
 }
 
-fn append_file(name: &str, line: &str, limit: u64, keep: usize) {
+const LOG_KEEP: usize = 150;
+
+fn retain_tail(text: &str, keep: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    let start = lines.len().saturating_sub(keep);
+    let mut body = lines[start..].join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body
+}
+
+fn append_file(name: &str, line: &str) {
     let dir = crate::paths::temp_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -146,18 +158,14 @@ fn append_file(name: &str, line: &str, limit: u64, keep: usize) {
     };
     let _ = writeln!(file, "{line}");
     drop(file);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return;
-    };
-    if meta.len() <= limit {
-        return;
-    }
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
-    let kept: Vec<&str> = text.lines().rev().take(keep).collect();
-    let body = kept.into_iter().rev().collect::<Vec<_>>().join("\n");
-    let _ = std::fs::write(&path, body + "\n");
+    let lines = text.lines().filter(|line| !line.is_empty()).count();
+    if lines <= LOG_KEEP {
+        return;
+    }
+    let _ = std::fs::write(&path, retain_tail(&text, LOG_KEEP));
 }
 
 #[cfg(test)]
@@ -195,5 +203,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["d", "e"]
         );
+    }
+
+    #[test]
+    fn drops_lines_past_the_fixed_cap() {
+        let mut text = String::new();
+        for index in 0..151 {
+            text.push_str(&format!("n {index}\n"));
+        }
+        let kept = retain_tail(&text, LOG_KEEP);
+        let lines: Vec<_> = kept.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[0], "n 1");
+        assert_eq!(lines[149], "n 150");
+        assert_eq!(retain_tail("a\nb\n", LOG_KEEP).lines().count(), 2);
     }
 }

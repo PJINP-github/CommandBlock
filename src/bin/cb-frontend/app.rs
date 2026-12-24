@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use crate::client::{self, QueryRequest, WorkerEvent};
+use command_block::pool::{BackendRow, format_mb, frontend_memory_hundredths};
+
+use crate::client::{self, PanelCommand, QueryRequest, WorkerEvent};
 use crate::hotkey::{self, HotkeyConfig, Shortcut};
 
 const WINDOW_WIDTH: f32 = 640.0;
@@ -14,6 +16,7 @@ const QUERY_DEBOUNCE: Duration = Duration::from_millis(30);
 const BLUR_HIDE_DELAY: Duration = Duration::from_millis(150);
 const HINT_CHARS: usize = 10;
 const PANEL_SIZE: egui::Vec2 = egui::vec2(640.0, 360.0);
+const SETTING_SIZE: egui::Vec2 = egui::vec2(720.0, 320.0);
 const PANEL_ROW: f32 = 168.0;
 const PANEL_GAP: f32 = 8.0;
 const FRONT_LOG: egui::Color32 = egui::Color32::from_rgb(121, 184, 255);
@@ -73,6 +76,7 @@ pub struct CommandBlockApp {
     debounce_at: Option<Instant>,
     window_height: f32,
     query_tx: mpsc::Sender<QueryRequest>,
+    panel_tx: mpsc::Sender<PanelCommand>,
     query_rx: mpsc::Receiver<WorkerEvent>,
     visible: bool,
     focus_window: bool,
@@ -84,9 +88,11 @@ pub struct CommandBlockApp {
     panel_open: bool,
     panel_close: Arc<AtomicBool>,
     panel_placed: Arc<AtomicBool>,
-    backend_ready: usize,
-    backend_version: String,
-    backend_threads: u32,
+    setting_open: bool,
+    setting_close: Arc<AtomicBool>,
+    setting_placed: Arc<AtomicBool>,
+    setting_reset: Arc<AtomicBool>,
+    backend_rows: Vec<BackendRow>,
     ghost: Option<String>,
     ghost_query: String,
 }
@@ -95,7 +101,7 @@ impl CommandBlockApp {
     fn new(cc: &eframe::CreationContext<'_>, started: Instant) -> Self {
         style_ui(&cc.egui_ctx);
         let hotkeys = install_hotkeys(&cc.egui_ctx);
-        let (query_tx, query_rx) = client::start(cc.egui_ctx.clone());
+        let (query_tx, panel_tx, query_rx) = client::start(cc.egui_ctx.clone());
         tracing::info!(
             role = "frontend",
             "show {}, hide {}, Esc hides, blur hides after {}ms",
@@ -115,6 +121,7 @@ impl CommandBlockApp {
             debounce_at: Some(Instant::now()),
             window_height: INPUT_HEIGHT,
             query_tx,
+            panel_tx,
             query_rx,
             visible: true,
             focus_window: true,
@@ -126,9 +133,11 @@ impl CommandBlockApp {
             panel_open: false,
             panel_close: Arc::new(AtomicBool::new(false)),
             panel_placed: Arc::new(AtomicBool::new(false)),
-            backend_ready: 0,
-            backend_version: String::new(),
-            backend_threads: 0,
+            setting_open: false,
+            setting_close: Arc::new(AtomicBool::new(false)),
+            setting_placed: Arc::new(AtomicBool::new(false)),
+            setting_reset: Arc::new(AtomicBool::new(false)),
+            backend_rows: Vec::new(),
             ghost: None,
             ghost_query: String::new(),
         }
@@ -228,14 +237,8 @@ impl CommandBlockApp {
                         self.focus_window = true;
                     }
                 }
-                WorkerEvent::Stats {
-                    ready,
-                    version,
-                    threads,
-                } => {
-                    self.backend_ready = ready;
-                    self.backend_version = version;
-                    self.backend_threads = threads;
+                WorkerEvent::Stats { rows } => {
+                    self.backend_rows = rows;
                 }
             }
         }
@@ -250,8 +253,8 @@ impl CommandBlockApp {
             return;
         }
         self.debounce_at = None;
-        if is_panel_command(&self.query) {
-            self.open_panel();
+        if let Some(name) = slash_hit(&self.query) {
+            self.open_slash(name);
             return;
         }
         if self.last_sent.as_deref() == Some(self.query.as_str()) {
@@ -316,12 +319,29 @@ impl CommandBlockApp {
         }
     }
 
+    fn open_slash(&mut self, name: &str) {
+        match name {
+            "panel" => self.open_panel(),
+            "setting" => self.open_setting(),
+            _ => {}
+        }
+    }
+
     fn open_panel(&mut self) {
         if !self.panel_open {
             self.panel_placed.store(false, Ordering::Relaxed);
             self.panel_close.store(false, Ordering::Relaxed);
         }
         self.panel_open = true;
+    }
+
+    fn open_setting(&mut self) {
+        if !self.setting_open {
+            self.setting_placed.store(false, Ordering::Relaxed);
+            self.setting_close.store(false, Ordering::Relaxed);
+            self.setting_reset.store(true, Ordering::Relaxed);
+        }
+        self.setting_open = true;
     }
 
     fn sync_panel(&mut self, ctx: &egui::Context) {
@@ -331,9 +351,8 @@ impl CommandBlockApp {
         if !self.panel_open {
             return;
         }
-        let ready = self.backend_ready;
-        let version = self.backend_version.clone();
-        let threads = self.backend_threads;
+        let rows = self.backend_rows.clone();
+        let commands = self.panel_tx.clone();
         let close = Arc::clone(&self.panel_close);
         let placed = Arc::clone(&self.panel_placed);
         ctx.show_viewport_deferred(
@@ -349,7 +368,34 @@ impl CommandBlockApp {
                 .with_taskbar(true)
                 .with_inner_size(PANEL_SIZE)
                 .with_min_inner_size(PANEL_SIZE),
-            move |ui, _class| draw_panel(ui, ready, &version, threads, &close, &placed),
+            move |ui, _class| draw_panel(ui, &rows, &commands, &close, &placed),
+        );
+    }
+
+    fn sync_setting(&mut self, ctx: &egui::Context) {
+        if self.setting_close.swap(false, Ordering::Relaxed) {
+            self.setting_open = false;
+        }
+        if !self.setting_open {
+            return;
+        }
+        let close = Arc::clone(&self.setting_close);
+        let placed = Arc::clone(&self.setting_placed);
+        let reset = Arc::clone(&self.setting_reset);
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("command-block-setting"),
+            egui::ViewportBuilder::default()
+                .with_title("Setting")
+                .with_icon(blank_icon())
+                .with_decorations(true)
+                .with_resizable(false)
+                .with_close_button(true)
+                .with_minimize_button(false)
+                .with_maximize_button(false)
+                .with_taskbar(true)
+                .with_inner_size(SETTING_SIZE)
+                .with_min_inner_size(SETTING_SIZE),
+            move |ui, _class| crate::setting::draw(ui, &close, &placed, &reset),
         );
     }
 
@@ -366,8 +412,8 @@ impl CommandBlockApp {
     }
 }
 
-fn is_panel_command(query: &str) -> bool {
-    query.trim() == "/panel"
+fn slash_hit(query: &str) -> Option<&'static str> {
+    command_block::engine::exact_slash_command(&command_block::engine::load_shortcuts(), query)
 }
 
 fn blank_icon() -> Arc<egui::IconData> {
@@ -380,9 +426,8 @@ fn blank_icon() -> Arc<egui::IconData> {
 
 fn draw_panel(
     ui: &mut egui::Ui,
-    ready: usize,
-    version: &str,
-    threads: u32,
+    rows: &[BackendRow],
+    commands: &mpsc::Sender<PanelCommand>,
     close: &AtomicBool,
     placed: &AtomicBool,
 ) {
@@ -401,92 +446,216 @@ fn draw_panel(
     ui.ctx().request_repaint_after(Duration::from_millis(500));
     let lines = command_block::journal::tail(6);
     let (frequent, latest) = command_block::journal::open_stats();
-    let version = if version.is_empty() {
-        "—".to_string()
-    } else {
-        version.to_string()
-    };
-    let count_color = if ready == 0 { STATUS_COLOR } else { READY };
-    let state = backend_state(&lines);
     egui::Frame::new()
         .fill(BACKGROUND)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            card_row(
+            let add = card_row(
                 ui,
                 "前端",
                 "后端",
+                true,
+                |ui| frontend_card(ui, rows),
                 |ui| {
-                    metric(ui, "前端", env!("CARGO_PKG_VERSION"), VALUE);
-                    metric(ui, "后端", &version, VALUE);
-                    metric(ui, "个数", &ready.to_string(), count_color);
-                },
-                |ui| {
-                    metric(ui, "版本", &version, VALUE);
-                    metric(ui, "就绪", &ready.to_string(), count_color);
-                    metric(ui, "线程", &threads.to_string(), VALUE);
-                    metric(ui, "状态", &state, log_color(&format!("backend {state}")));
+                    backend_card(ui, rows, commands);
                 },
             );
+            if add {
+                let _ = commands.send(PanelCommand::Add);
+            }
             ui.add_space(PANEL_GAP);
             card_row(
                 ui,
                 "日志",
                 "统计",
-                |ui| {
-                    if lines.is_empty() {
-                        faint(ui, "无日志");
-                    } else {
-                        for line in lines.iter().take(6) {
-                            let color = log_color(line);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(line)
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(color),
-                                )
-                                .truncate(),
-                            );
-                        }
-                    }
-                },
-                |ui| {
-                    if frequent.is_empty() && latest.is_empty() {
-                        faint(ui, "无记录");
-                        return;
-                    }
-                    faint(ui, "最多");
-                    for hit in frequent.iter().take(3) {
-                        stat_line(
-                            ui,
-                            &format!("{} {}", hit.kind, hit.name),
-                            &hit.count.to_string(),
-                        );
-                    }
-                    faint(ui, "最近");
-                    for hit in latest.iter().take(2) {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("{} {}", hit.kind, hit.name))
-                                    .size(11.0)
-                                    .color(VALUE),
-                            )
-                            .truncate(),
-                        );
-                    }
-                },
+                false,
+                |ui| log_card(ui, &lines),
+                |ui| stats_card(ui, &frequent, &latest),
             );
         });
+}
+
+fn frontend_card(ui: &mut egui::Ui, rows: &[BackendRow]) {
+    let lines = frontend_lines(rows);
+    let size = shrunk_size(ui, lines.len());
+    scroll_body(ui, "panel-front", |ui| {
+        for line in lines {
+            ui.add(
+                egui::Label::new(egui::RichText::new(line.text).size(size).color(line.color))
+                    .truncate(),
+            );
+        }
+    });
+}
+
+struct PanelLine {
+    text: String,
+    color: egui::Color32,
+}
+
+fn frontend_lines(rows: &[BackendRow]) -> Vec<PanelLine> {
+    let memory = match frontend_memory_hundredths() {
+        Some(amount) => format!("内存 {} MB", format_mb(amount)),
+        None => "内存 —".to_string(),
+    };
+    let mut lines = vec![
+        PanelLine {
+            text: format!("版本 {}", env!("CARGO_PKG_VERSION")),
+            color: VALUE,
+        },
+        PanelLine {
+            text: memory,
+            color: VALUE,
+        },
+    ];
+    if rows.is_empty() {
+        lines.push(PanelLine {
+            text: "分配 无".to_string(),
+            color: MUTED,
+        });
+        return lines;
+    }
+    lines.push(PanelLine {
+        text: "分配".to_string(),
+        color: MUTED,
+    });
+    for row in rows {
+        let color = if row.responding { READY } else { FAIL_LOG };
+        lines.push(PanelLine {
+            text: format!("{}  {}", row.pid, row.handled),
+            color,
+        });
+    }
+    lines
+}
+
+fn shrunk_size(ui: &egui::Ui, count: usize) -> f32 {
+    let count = count.max(1) as f32;
+    let spacing = ui.spacing().item_spacing.y;
+    let available = ui.available_height();
+    ((available - spacing * (count - 1.0)) / count).clamp(8.0, 12.0)
+}
+
+fn backend_card(ui: &mut egui::Ui, rows: &[BackendRow], commands: &mpsc::Sender<PanelCommand>) {
+    if rows.is_empty() {
+        faint(ui, "无后端");
+        return;
+    }
+    scroll_body(ui, "panel-back", |ui| {
+        for row in rows {
+            let memory = match row.memory_hundredths {
+                Some(amount) => format!("{} MB", format_mb(amount)),
+                None => "—".to_string(),
+            };
+            let (state, state_color) = if row.responding {
+                ("生效", READY)
+            } else {
+                ("无响应", FAIL_LOG)
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(row.pid.to_string())
+                        .size(10.0)
+                        .color(VALUE),
+                );
+                if action_label(ui, "退出", FAIL_LOG).clicked() {
+                    let _ = commands.send(PanelCommand::Stop(row.pid));
+                }
+                if action_label(ui, "重启", FRONT_LOG).clicked() {
+                    let _ = commands.send(PanelCommand::Restart(row.pid));
+                }
+                ui.label(egui::RichText::new(memory).size(10.0).color(VALUE));
+                ui.label(egui::RichText::new(state).size(10.0).color(state_color));
+            });
+        }
+    });
+}
+
+fn action_label(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    ui.add(
+        egui::Label::new(egui::RichText::new(text).size(10.0).color(color))
+            .sense(egui::Sense::click()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn log_card(ui: &mut egui::Ui, lines: &[String]) {
+    scroll_body(ui, "panel-log", |ui| {
+        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.set_width(ui.available_width());
+            if lines.is_empty() {
+                faint(ui, "无日志");
+                return;
+            }
+            for line in lines.iter().take(6) {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(line)
+                            .size(11.0)
+                            .monospace()
+                            .color(log_color(line)),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .halign(egui::Align::Center),
+                );
+            }
+        });
+    });
+}
+
+fn stats_card(
+    ui: &mut egui::Ui,
+    frequent: &[command_block::journal::OpenHit],
+    latest: &[command_block::journal::OpenHit],
+) {
+    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.set_width(ui.available_width());
+        if frequent.is_empty() && latest.is_empty() {
+            faint(ui, "无记录");
+            return;
+        }
+        ui.add(egui::Label::new(egui::RichText::new("最多").size(11.0).color(MUTED)).truncate());
+        for hit in frequent.iter().take(3) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{} {} {}", hit.kind, hit.name, hit.count))
+                        .size(11.0)
+                        .color(VALUE),
+                )
+                .truncate(),
+            );
+        }
+        ui.add(egui::Label::new(egui::RichText::new("最近").size(11.0).color(MUTED)).truncate());
+        for hit in latest.iter().take(2) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{} {}", hit.kind, hit.name))
+                        .size(11.0)
+                        .color(VALUE),
+                )
+                .truncate(),
+            );
+        }
+    });
+}
+
+fn scroll_body(ui: &mut egui::Ui, salt: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let height = ui.available_height();
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(height)
+        .show(ui, body);
 }
 
 fn card_row(
     ui: &mut egui::Ui,
     left_title: &str,
     right_title: &str,
+    right_clickable: bool,
     left: impl FnOnce(&mut egui::Ui),
     right: impl FnOnce(&mut egui::Ui),
-) {
+) -> bool {
     let gap = PANEL_GAP;
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PANEL_ROW), egui::Sense::hover());
@@ -496,15 +665,32 @@ fn card_row(
         egui::pos2(rect.left() + card_width + gap, rect.top()),
         egui::vec2(card_width, PANEL_ROW),
     );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-        region(ui, left_title, left);
-    });
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-        region(ui, right_title, right);
-    });
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("panel-card", left_title))
+            .max_rect(left_rect),
+        |ui| {
+            region(ui, left_title, false, left);
+        },
+    );
+    let mut clicked = false;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("panel-card", right_title))
+            .max_rect(right_rect),
+        |ui| {
+            clicked = region(ui, right_title, right_clickable, right);
+        },
+    );
+    clicked
 }
 
-fn region(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+fn region(
+    ui: &mut egui::Ui,
+    title: &str,
+    clickable: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
     let outer = ui.available_size();
     let frame = egui::Frame::new()
         .fill(egui::Color32::from_rgb(22, 22, 24))
@@ -512,48 +698,37 @@ fn region(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(10, 8));
     let inner = egui::vec2((outer.x - 22.0).max(0.0), (outer.y - 18.0).max(0.0));
+    let mut clicked = false;
     frame.show(ui, |ui| {
         ui.set_min_size(inner);
         ui.set_max_size(inner);
         ui.set_clip_rect(ui.max_rect());
         ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(egui::RichText::new(title).size(11.0).color(MUTED));
+        let color = if clickable { VALUE } else { MUTED };
+        let text = egui::RichText::new(title).size(11.0).color(color);
+        if clickable {
+            let response = ui
+                .add(egui::Label::new(text).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("再开一个后端");
+            clicked = response.clicked();
+        } else {
+            ui.label(text);
+        }
         body(ui);
     });
+    clicked
 }
 
 fn faint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(11.0).color(MUTED));
 }
 
-fn stat_line(ui: &mut egui::Ui, label: &str, count: &str) {
-    ui.horizontal(|ui| {
-        let count_width = 28.0;
-        let name_width = (ui.available_width() - count_width).max(0.0);
-        ui.add_sized(
-            [name_width, 16.0],
-            egui::Label::new(egui::RichText::new(label).size(11.0).color(VALUE)).truncate(),
-        );
-        ui.label(egui::RichText::new(count).size(11.0).color(READY));
-    });
-}
-
-fn backend_state(lines: &[String]) -> String {
-    for line in lines.iter().rev() {
-        let Some(text) = line.strip_prefix("backend ") else {
-            continue;
-        };
-        if text.starts_with("线程") {
-            continue;
-        }
-        return text.chars().take(8).collect();
-    }
-    "—".to_string()
-}
-
 fn log_color(line: &str) -> egui::Color32 {
     if line.contains("失败") || line.contains("退出") {
         FAIL_LOG
+    } else if line.contains("不存在") || line.contains("不可用") {
+        STATUS_COLOR
     } else if line.starts_with("backend") {
         READY
     } else if line.starts_with("frontend") {
@@ -561,16 +736,6 @@ fn log_color(line: &str) -> egui::Color32 {
     } else {
         MUTED
     }
-}
-
-fn metric(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [36.0, 16.0],
-            egui::Label::new(egui::RichText::new(label).size(11.0).color(MUTED)),
-        );
-        ui.label(egui::RichText::new(value).size(12.0).color(color));
-    });
 }
 
 fn link_status(status: &str) -> bool {
@@ -589,6 +754,7 @@ impl eframe::App for CommandBlockApp {
         self.send_query_if_due(ctx);
         self.sync_window_size(ctx);
         self.sync_panel(ctx);
+        self.sync_setting(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -670,8 +836,8 @@ impl eframe::App for CommandBlockApp {
                     state.store(ui.ctx(), output.response.id);
                 }
                 if output.response.changed() {
-                    if is_panel_command(&self.query) {
-                        self.open_panel();
+                    if let Some(name) = slash_hit(&self.query) {
+                        self.open_slash(name);
                     }
                     self.debounce_at = Some(Instant::now() + QUERY_DEBOUNCE);
                     ctx.request_repaint_after(QUERY_DEBOUNCE);
@@ -692,8 +858,8 @@ impl eframe::App for CommandBlockApp {
                 }
                 let submitted =
                     response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if submitted && is_panel_command(&self.query) {
-                    self.open_panel();
+                if submitted && let Some(name) = slash_hit(&self.query) {
+                    self.open_slash(name);
                     self.debounce_at = None;
                     self.hide(&ctx);
                 } else if submitted {
@@ -870,7 +1036,7 @@ fn color_to_gamma(color: egui::Color32) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_hint, paint_ghost, style_ui};
+    use super::{FAIL_LOG, STATUS_COLOR, clip_hint, log_color, paint_ghost, style_ui};
     use eframe::egui;
 
     #[test]
@@ -882,6 +1048,10 @@ mod tests {
         assert_eq!(clip_hint("未知域 foo，按 Tab 查看可用域"), "未知域 foo");
         assert_eq!(clip_hint("预留模式，尚未实现"), "预留模式，尚未实现");
         assert_eq!(clip_hint("查询超时"), "查询超时");
+        assert_eq!(clip_hint("路径不存在"), "路径不存在");
+        assert_eq!(log_color("backend 路径不存在"), STATUS_COLOR);
+        assert_eq!(log_color("backend 配置不可用"), STATUS_COLOR);
+        assert_eq!(log_color("backend 执行失败"), FAIL_LOG);
         let missing = clip_hint("路径不存在：C:\\一个不存在的路径");
         assert_eq!(missing, "路径不存在：C:\\一");
         assert!(missing.chars().count() <= 10);
