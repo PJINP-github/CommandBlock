@@ -1,0 +1,28 @@
+[package]
+name = "command_block"
+version = "0.3.0"
+edition = "2024"
+default-run = "cb-frontend"
+
+[dependencies]
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "system_fonts"] }
+global-hotkey = { version = "0.11", optional = true }
+interprocess = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-log = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+default = ["frontend"]
+frontend = ["dep:eframe", "dep:global-hotkey"]
+
+[[bin]]
+name = "cb-frontend"
+path = "src/bin/cb-frontend/main.rs"
+required-features = ["frontend"]
+
+[[bin]]
+name = "cb-backend"
+path = "src/bin/cb-backend.rs"
