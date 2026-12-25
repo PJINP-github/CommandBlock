@@ -9,6 +9,7 @@ use command_block::pool::{BackendRow, format_mb, frontend_memory_hundredths};
 
 use crate::client::{self, PanelCommand, QueryRequest, WorkerEvent};
 use crate::hotkey::{self, HotkeyConfig, Shortcut};
+use crate::voice;
 
 const WINDOW_WIDTH: f32 = 640.0;
 const INPUT_HEIGHT: f32 = 56.0;
@@ -57,6 +58,7 @@ pub fn run(started: Instant) -> eframe::Result {
 enum HotkeyCommand {
     Show { at: Instant },
     Hide,
+    Voice,
 }
 
 struct HotkeyRuntime {
@@ -92,6 +94,10 @@ pub struct CommandBlockApp {
     setting_close: Arc<AtomicBool>,
     setting_placed: Arc<AtomicBool>,
     setting_reset: Arc<AtomicBool>,
+    voice_open: bool,
+    voice_close: Arc<AtomicBool>,
+    voice_placed: Arc<AtomicBool>,
+    voice: voice::VoiceEngine,
     backend_rows: Vec<BackendRow>,
     ghost: Option<String>,
     ghost_query: String,
@@ -104,9 +110,10 @@ impl CommandBlockApp {
         let (query_tx, panel_tx, query_rx) = client::start(cc.egui_ctx.clone());
         tracing::info!(
             role = "frontend",
-            "show {}, hide {}, Esc hides, blur hides after {}ms",
+            "show {}, hide {}, voice {}, Esc hides, blur hides after {}ms",
             hotkey::format_shortcut(HotkeyConfig::default().show),
             hotkey::format_shortcut(HotkeyConfig::default().hide),
+            hotkey::format_shortcut(HotkeyConfig::default().voice),
             BLUR_HIDE_DELAY.as_millis()
         );
 
@@ -137,6 +144,10 @@ impl CommandBlockApp {
             setting_close: Arc::new(AtomicBool::new(false)),
             setting_placed: Arc::new(AtomicBool::new(false)),
             setting_reset: Arc::new(AtomicBool::new(false)),
+            voice_open: false,
+            voice_close: Arc::new(AtomicBool::new(false)),
+            voice_placed: Arc::new(AtomicBool::new(false)),
+            voice: voice::VoiceEngine::new(),
             backend_rows: Vec::new(),
             ghost: None,
             ghost_query: String::new(),
@@ -182,6 +193,13 @@ impl CommandBlockApp {
             match command {
                 HotkeyCommand::Show { at } => self.show(ctx, at),
                 HotkeyCommand::Hide => self.hide(ctx),
+                HotkeyCommand::Voice => {
+                    if self.voice.toggle(Instant::now()) {
+                        ctx.request_repaint_of(egui::ViewportId::from_hash_of(
+                            "command-block-voice",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -323,8 +341,17 @@ impl CommandBlockApp {
         match name {
             "panel" => self.open_panel(),
             "setting" => self.open_setting(),
+            "voice" => self.open_voice(),
             _ => {}
         }
+    }
+
+    fn open_voice(&mut self) {
+        if !self.voice_open {
+            self.voice_placed.store(false, Ordering::Relaxed);
+            self.voice_close.store(false, Ordering::Relaxed);
+        }
+        self.voice_open = true;
     }
 
     fn open_panel(&mut self) {
@@ -397,6 +424,53 @@ impl CommandBlockApp {
                 .with_min_inner_size(SETTING_SIZE),
             move |ui, _class| crate::setting::draw(ui, &close, &placed, &reset),
         );
+    }
+
+    fn sync_voice(&mut self, ctx: &egui::Context) {
+        if self.voice_close.swap(false, Ordering::Relaxed) {
+            self.voice_open = false;
+        }
+        if !self.voice_open {
+            return;
+        }
+        let close = Arc::clone(&self.voice_close);
+        let placed = Arc::clone(&self.voice_placed);
+        let panel = self.voice.panel();
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("command-block-voice"),
+            egui::ViewportBuilder::default()
+                .with_title("Voice")
+                .with_icon(blank_icon())
+                .with_decorations(true)
+                .with_resizable(false)
+                .with_close_button(true)
+                .with_minimize_button(false)
+                .with_maximize_button(false)
+                .with_taskbar(true)
+                .with_inner_size(voice::VOICE_SIZE)
+                .with_min_inner_size(voice::VOICE_SIZE),
+            move |ui, _class| voice::draw(ui, &close, &placed, &panel),
+        );
+    }
+
+    fn apply_voice_command(&mut self, ctx: &egui::Context, text: &str) {
+        if !self.visible {
+            self.visible = true;
+            self.focus_window = true;
+            self.seen_focus = false;
+            self.blur_since = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if let Some(center) = egui::ViewportCommand::center_on_screen(ctx) {
+                ctx.send_viewport_cmd(center);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.query = text.to_string();
+        self.cursor = self.query.chars().count();
+        self.last_sent = None;
+        self.debounce_at = None;
+        self.status.clear();
+        self.refresh_ghost();
     }
 
     fn refresh_ghost(&mut self) {
@@ -755,6 +829,19 @@ impl eframe::App for CommandBlockApp {
         self.sync_window_size(ctx);
         self.sync_panel(ctx);
         self.sync_setting(ctx);
+        self.sync_voice(ctx);
+        self.voice.apply();
+        if let Some(text) = self.voice.poll() {
+            self.apply_voice_command(ctx, &text);
+        }
+        if self.voice.listening() {
+            if self.status.is_empty() {
+                self.status = "正在听".to_string();
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.status == "正在听" {
+            self.status.clear();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -975,6 +1062,7 @@ fn install_hotkeys(ctx: &egui::Context) -> Option<HotkeyRuntime> {
     let config = HotkeyConfig::default();
     let show_id = register(&manager, config.show, "show");
     let hide_id = register(&manager, config.hide, "hide");
+    let voice_id = register(&manager, config.voice, "voice");
     let (sender, events) = mpsc::channel();
     let ctx = ctx.clone();
 
@@ -988,6 +1076,8 @@ fn install_hotkeys(ctx: &egui::Context) -> Option<HotkeyRuntime> {
                 Some(HotkeyCommand::Show { at: Instant::now() })
             } else if Some(event.id) == hide_id {
                 Some(HotkeyCommand::Hide)
+            } else if Some(event.id) == voice_id {
+                Some(HotkeyCommand::Voice)
             } else {
                 None
             };

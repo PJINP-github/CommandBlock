@@ -1,0 +1,6 @@
+volume: 0.03
+wake: 小爱 小爱
+max_chars: 12
+mode: wake
+model: zipformer_ctc
+threads: 1

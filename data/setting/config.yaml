@@ -24,6 +24,8 @@ settings:
     - action
   backend:
     exe: cb-backend.exe
+    pool: 1
+    threads: 1
 
 domains:
   'f:':

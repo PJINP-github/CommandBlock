@@ -25,6 +25,8 @@ pub struct Shortcuts {
     shell_allow: Vec<String>,
     action_timeout: Duration,
     backend_exe: String,
+    backend_pool: usize,
+    backend_threads: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +209,27 @@ impl Opener for SystemOpener {
 
 pub fn backend_exe_spec() -> String {
     load_shortcuts().backend_exe
+}
+
+/// Backend processes the frontend keeps. The panel cannot pass this either.
+pub const MAX_BACKENDS: usize = 3;
+
+/// `pool` is the process count and `threads` is the pool inside each process.
+/// Their product stays at or under [`MAX_BACKENDS`].
+pub fn fit_backend_budget(pool: u32, threads: u32) -> (usize, usize) {
+    let pool = usize::try_from(pool).unwrap_or(1).clamp(1, MAX_BACKENDS);
+    let mut threads = usize::try_from(threads).unwrap_or(1).clamp(1, MAX_BACKENDS);
+    let share = (MAX_BACKENDS / pool).max(1);
+    threads = threads.min(share);
+    (pool, threads)
+}
+
+pub fn backend_pool() -> usize {
+    load_shortcuts().backend_pool
+}
+
+pub fn backend_threads() -> usize {
+    load_shortcuts().backend_threads
 }
 
 pub fn load_shortcuts() -> Shortcuts {
@@ -730,7 +753,7 @@ pub fn query(shortcuts: &Shortcuts, raw: &str) -> (Vec<Candidate>, Option<String
 }
 
 pub fn slash_commands() -> &'static [&'static str] {
-    &["panel", "setting"]
+    &["panel", "setting", "voice"]
 }
 
 pub fn exact_slash_command(shortcuts: &Shortcuts, raw: &str) -> Option<&'static str> {
@@ -1430,6 +1453,8 @@ impl Shortcuts {
     fn from_raw(raw: RawFile) -> Self {
         let settings = raw.settings;
         let backend_exe = settings.backend.exe.trim().to_string();
+        let (backend_pool, backend_threads) =
+            fit_backend_budget(settings.backend.pool, settings.backend.threads);
         let mut domains = builtin_domains();
         for (prefix, domain) in raw.domains {
             domains.insert(prefix, domain);
@@ -1506,6 +1531,8 @@ impl Shortcuts {
                 })
                 .collect(),
             backend_exe,
+            backend_pool,
+            backend_threads,
         }
     }
 }
@@ -1587,10 +1614,28 @@ impl Default for RawSettings {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn one_u32() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
 struct RawBackend {
     #[serde(default)]
     exe: String,
+    #[serde(default = "one_u32")]
+    pool: u32,
+    #[serde(default = "one_u32")]
+    threads: u32,
+}
+
+impl Default for RawBackend {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            pool: one_u32(),
+            threads: one_u32(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1860,6 +1905,24 @@ mod tests {
         let shortcuts =
             parse_document(include_str!("../data/setting/config.yaml")).expect("config");
         assert_eq!(shortcuts.backend_exe, "cb-backend.exe");
+        assert_eq!(shortcuts.backend_pool, 1);
+        assert_eq!(shortcuts.backend_threads, 1);
+    }
+
+    #[test]
+    fn backend_budget_stays_within_three() {
+        assert_eq!(fit_backend_budget(1, 1), (1, 1));
+        assert_eq!(fit_backend_budget(0, 0), (1, 1));
+        assert_eq!(fit_backend_budget(9, 9), (3, 1));
+        assert_eq!(fit_backend_budget(1, 9), (1, 3));
+        assert_eq!(fit_backend_budget(2, 2), (2, 1));
+        let shortcuts = parse_document(
+            "settings:\n  backend:\n    exe: cb-backend.exe\n    pool: 4\n    threads: 4\n",
+        )
+        .expect("yaml");
+        assert_eq!(shortcuts.backend_pool, 3);
+        assert_eq!(shortcuts.backend_threads, 1);
+        assert_eq!(shortcuts.backend_exe, "cb-backend.exe");
     }
 
     #[test]
@@ -2111,13 +2174,19 @@ mod tests {
             completion_suffix(&shortcuts, &[], "/S").as_deref(),
             Some("etting")
         );
+        assert_eq!(
+            completion_suffix(&shortcuts, &[], "/v").as_deref(),
+            Some("oice")
+        );
         assert_eq!(completion_suffix(&shortcuts, &[], "/"), None);
         assert_eq!(completion_suffix(&shortcuts, &[], "/panel"), None);
         assert_eq!(completion_suffix(&shortcuts, &[], "/setting"), None);
+        assert_eq!(completion_suffix(&shortcuts, &[], "/voice"), None);
         assert_eq!(completion_suffix(&shortcuts, &[], "/z"), None);
         assert_eq!(completion_suffix(&shortcuts, &[], "/p anel"), None);
         assert_eq!(exact_slash_command(&shortcuts, " /panel "), Some("panel"));
         assert_eq!(exact_slash_command(&shortcuts, "/setting"), Some("setting"));
+        assert_eq!(exact_slash_command(&shortcuts, "/voice"), Some("voice"));
         assert_eq!(exact_slash_command(&shortcuts, "/PANEL"), Some("panel"));
         assert_eq!(exact_slash_command(&shortcuts, "/p"), None);
         assert_eq!(exact_slash_command(&shortcuts, "panel"), None);

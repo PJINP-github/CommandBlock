@@ -6,6 +6,7 @@ pub mod journal;
 pub mod paths;
 pub mod pool;
 pub mod runtime;
+pub mod voice;
 
 pub fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()

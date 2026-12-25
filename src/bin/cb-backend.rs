@@ -1,3 +1,6 @@
+// Release builds do not open a console. Debug builds still log in the terminal.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 fn main() {
     command_block::init_logging();
     let socket = match socket_name() {

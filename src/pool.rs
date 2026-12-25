@@ -96,7 +96,11 @@ impl Pool {
             version: String::new(),
             threads: 0,
             probes: 0,
-            desired: POOL_SIZE,
+            desired: if follow_yaml {
+                crate::engine::backend_pool()
+            } else {
+                POOL_SIZE
+            },
             job: ProcessGroup::new(),
         };
         pool.reconcile();
@@ -115,7 +119,11 @@ impl Pool {
     }
 
     pub fn add_backend(&mut self) {
-        self.desired = self.desired.saturating_add(1);
+        let next = capped_desire(self.desired);
+        if next == self.desired {
+            return;
+        }
+        self.desired = next;
         journal::note("frontend", "新增后端");
         self.reconcile();
     }
@@ -421,6 +429,10 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+fn capped_desire(current: usize) -> usize {
+    current.saturating_add(1).min(crate::engine::MAX_BACKENDS)
+}
+
 fn plan(workers: &[WorkerView], target: usize) -> Vec<Step> {
     let current_alive = workers
         .iter()
@@ -678,6 +690,16 @@ fn same_backend(left: &Path, left_stamp: ExeStamp, right: &Path, right_stamp: Ex
 fn spawn_process(exe: &Path, socket: &str) -> Result<Child, IpcError> {
     let mut command = Command::new(exe);
     command.arg("--socket").arg(socket).stdin(Stdio::null());
+    // A release parent has no console. Without this, a console-subsystem child
+    // opens its own terminal. Debug builds keep the inherited log window.
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        use std::os::windows::process::CommandExt;
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+    }
     command.spawn().map_err(IpcError::from)
 }
 
@@ -972,6 +994,14 @@ mod tests {
             .iter()
             .filter(|step| matches!(step, Step::Spawn))
             .count()
+    }
+
+    #[test]
+    fn added_backends_stop_at_three() {
+        assert_eq!(capped_desire(0), 1);
+        assert_eq!(capped_desire(1), 2);
+        assert_eq!(capped_desire(3), 3);
+        assert_eq!(capped_desire(9), 3);
     }
 
     #[test]

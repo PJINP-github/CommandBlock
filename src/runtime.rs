@@ -233,6 +233,7 @@ fn state_path() -> PathBuf {
     crate::paths::temp_dir().join(format!("state-{}-{seq}.json", std::process::id()))
 }
 
+/// `CB_WORKERS` wins when it is 1..=64. Otherwise each backend uses the yaml budget.
 fn worker_count() -> usize {
     if let Ok(raw) = std::env::var("CB_WORKERS")
         && let Ok(count) = raw.trim().parse::<usize>()
@@ -240,10 +241,7 @@ fn worker_count() -> usize {
     {
         return count;
     }
-    std::thread::available_parallelism()
-        .map(|count| count.get().min(4))
-        .unwrap_or(4)
-        .max(1)
+    crate::engine::backend_threads()
 }
 
 type Job = Box<dyn FnOnce() + Send>;

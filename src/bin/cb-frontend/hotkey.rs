@@ -10,6 +10,7 @@ pub struct Shortcut {
 pub struct HotkeyConfig {
     pub show: Shortcut,
     pub hide: Shortcut,
+    pub voice: Shortcut,
 }
 
 impl HotkeyConfig {
@@ -17,6 +18,7 @@ impl HotkeyConfig {
         Ok(Self {
             show: parse_shortcut(show)?,
             hide: parse_shortcut(hide)?,
+            voice: parse_shortcut("Ctrl+Alt+C")?,
         })
     }
 }
@@ -33,6 +35,10 @@ impl Default for HotkeyConfig {
                 hide: Shortcut {
                     modifiers: Modifiers::CONTROL | Modifiers::ALT,
                     code: Code::KeyX,
+                },
+                voice: Shortcut {
+                    modifiers: Modifiers::CONTROL | Modifiers::ALT,
+                    code: Code::KeyC,
                 },
             },
         }
@@ -287,6 +293,7 @@ mod tests {
         let config = HotkeyConfig::default();
         assert_eq!(parse_shortcut("Ctrl+Alt+Z").unwrap(), config.show);
         assert_eq!(parse_shortcut("ctrl+alt+x").unwrap(), config.hide);
+        assert_eq!(parse_shortcut("Ctrl+Alt+C").unwrap(), config.voice);
     }
 
     #[test]

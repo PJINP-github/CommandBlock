@@ -4,6 +4,14 @@ pub fn config_file() -> Option<PathBuf> {
     root().map(|dir| dir.join("data").join("setting").join("config.yaml"))
 }
 
+pub fn voice_file() -> Option<PathBuf> {
+    root().map(|dir| dir.join("data").join("setting").join("voice.yaml"))
+}
+
+pub fn voice_model_dir() -> Option<PathBuf> {
+    root().map(|dir| dir.join("data").join("setting").join("voice-model"))
+}
+
 pub fn temp_dir() -> PathBuf {
     root()
         .map(|dir| dir.join("data").join("temp"))
@@ -53,6 +61,11 @@ mod tests {
             Some("setting")
         );
         assert!(config.is_file());
+        let voice = voice_file().expect("voice settings");
+        assert_eq!(
+            voice.file_name().and_then(|name| name.to_str()),
+            Some("voice.yaml")
+        );
         let temp = temp_dir();
         assert_eq!(
             temp.file_name().and_then(|name| name.to_str()),

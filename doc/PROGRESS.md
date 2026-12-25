@@ -177,7 +177,7 @@ cargo clippy --bin cb-backend --no-default-features -- -D warnings
 
 ## v0.6 缺文件警告、索引缓存、日志上限
 
-状态：待手动验收。
+状态：已通过。
 
 ### 范围
 
@@ -204,3 +204,38 @@ cargo clippy --bin cb-backend --no-default-features -- -D warnings
 2. 别名预提示仍在。`d:m` 后面是 `ihomo`，`a:l` 后面是 `ocalsend`。已经存在的别名回车后仍能打开。
 3. 第一次运行后 `data/temp/index.cache` 会出现。再打开一次，别名搜索仍然正常。改完 `config.yaml` 后再查一次，新别名能被找到。
 4. 日志超过 150 条时，只留下最新的 150 条。
+
+## v0.7 离线中文语音识别
+
+状态：待手动验收。
+
+### 范围
+
+- 主输入框不变。`/voice` 打开标题为 Voice 的窗口，Alt+F4 只关掉它。
+- 快捷键 `Ctrl+Alt+C` 开或关麦克风。0.7 秒内再按一次无效。面板上「开启语音」开始听，「关闭语音」停止听。关掉 Voice 窗口不会松开麦克风。
+- 「语音转文字表述」露在转写框外。框内居中，只留最新 50 个字。
+- 音量滑条最左全部接受，最右全部拒绝。滑条下面有实时波纹，显示麦克风是否把声音送进前端。越过阈值的波纹是亮的，低于阈值的是暗的。启动词默认「小爱 小爱」。下拉可选「启动词」或「冷却」。中文字数超过设定值的指令放弃。确认写入 `data/setting/voice.yaml`。
+- 默认识别是 sherpa-onnx Zipformer-CTC 中文 small INT8，约 60MB，放在 `data/setting/voice-model/zipformer_ctc`。`voice.yaml` 的 `model` 可以选择别的目录，例如 `sense_voice`。没有模型时提示「模型未就绪」。录音只留在内存里。识别线程默认 1。
+- 打开程序时不启动语音。点「开启语音」或按 `Ctrl+Alt+C` 后才加载，面板先显示「正在开启」，就绪后才是「正在听」。
+- 后端进程数和每个后端的线程池写在 `config.yaml` 的 `settings.backend.pool` 和 `threads`，默认都是 1，加起来不超过 3 个线程。面板最多再开到 3 个后端进程。
+- 通过的指令写进输入框，不自动回车。麦克风开着且没有别的提示时，输入框右端是「正在听」。
+- 版本号 `0.7.0`。协议仍是 1。
+
+### 编译
+
+```text
+cargo test --all-targets -- --test-threads=1
+cargo clippy --all-targets -- -D warnings
+cargo clippy --bin cb-backend --no-default-features -- -D warnings
+```
+
+64 个测试通过（库 58，前端 6），clippy 无警告。新的后端进程日志是 `threads=1`。
+
+### 请你手动看的项
+
+1. 结束旧进程后重新运行。版本是 `0.7.0`。输入 `/v`，淡色是 `oice`。输入 `/voice` 回车，出现 Voice 窗口。主输入框还是原来那一条。Alt+F4 只关掉 Voice。
+2. 结束旧进程后再打开。任务管理器里，还没点「开启语音」时，不该因为语音模型多出大约 0.5GB。点「开启语音」后面板先写「正在开启」，过一会儿变成「正在听」。这段时间界面还能动。
+3. `data/setting/voice-model/zipformer_ctc` 里已有 `model.int8.onnx` 和 `tokens.txt`。没有这两份文件时，点「开启语音」，面板写「模型未就绪」。要换回 SenseVoice，把 `voice.yaml` 的 `model` 写成 `sense_voice`，模型放在 `voice-model/sense_voice`。
+4. 点「开启语音」，或按 `Ctrl+Alt+C`。说一句短中文，停一下。转写框里出现文字，最长 50 个字。再按一次快捷键，麦克风关掉。0.7 秒内连按不会来回开关。加载过程中再按一次，麦克风不会打开。
+5. 滑条拉到最右边后再说话，不再增加转写。拉回左边后又会转写。开启语音后，滑条下方的波纹跟着声音起伏；没声音时几乎是平线。低于横线的波纹变暗，越过横线的保持亮。关闭语音后回到平线。启动词选「启动词」时，说「小爱 小爱 打开记事本」，输入框变成「打开记事本」，不自动执行。字数设得很小再说长句，面板出现「指令过长」，输入框不改成这句。
+6. 点「确认」后关掉程序再开，`/voice` 里的滑条、启动词、字数和下拉还是刚才的值。`config.yaml` 里 `pool` 和 `threads` 默认是 1。面板里多次点「后端」，进程数停在 3 个。
